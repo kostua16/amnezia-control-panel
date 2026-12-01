@@ -3298,6 +3298,59 @@ function upsertPrStateComment(number, body, options = {}) {
   gh(['pr', 'comment', String(number), '--body', body]);
 }
 
+// mergeStateStatus values that must never be sent a merge request this cycle.
+// BLOCKED (failing required checks) and DIRTY (conflicts) are hard rejections,
+// DRAFT is not mergeable at all, and UNKNOWN means GitHub is still computing
+// mergeability — retrying next cycle is safer than racing the computation.
+const NOT_MERGEABLE_STATES = new Set(['BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN']);
+
+// Direct merges must verify mergeability first: a policy-blocked PR (e.g.
+// failing required statuses → mergeStateStatus BLOCKED) makes `gh pr merge`
+// exit non-zero, and the uncaught throw would abandon every remaining plan
+// action. A skipped or rejected merge is "not now" — the next project-manager
+// cycle re-evaluates the PR and the rest of the plan still applies.
+function mergePullRequest(number, options = {}) {
+  if (options.dryRun) {
+    console.log(`[dry-run] gh pr merge ${number} --squash`);
+    return;
+  }
+  const view = ghJson(
+    [
+      'pr',
+      'view',
+      String(number),
+      '--json',
+      'state,mergeable,mergeStateStatus',
+    ],
+    {},
+  );
+  const state = String(view.state ?? 'unknown');
+  const mergeStateStatus = String(view.mergeStateStatus ?? 'UNKNOWN');
+  if (
+    state !== 'OPEN' ||
+    view.mergeable === false ||
+    NOT_MERGEABLE_STATES.has(mergeStateStatus)
+  ) {
+    console.warn(
+      `project-manager: skipping merge of PR #${number}: state=${state} mergeable=${view.mergeable ?? 'unknown'} mergeStateStatus=${mergeStateStatus}`,
+    );
+    return;
+  }
+  try {
+    gh(['pr', 'merge', String(number), '--squash']);
+  } catch (error) {
+    // The view→merge race: a required check can flip to failure between the
+    // pre-check and the merge request. Log and move on, do not crash the step.
+    console.warn(
+      `project-manager: merge of PR #${number} rejected: ${String(
+        error?.stderr ?? error?.message ?? '',
+      )
+        .split('\n')[0]
+        .trim()}`,
+    );
+  }
+}
+
 function applyAction(action, options = {}) {
   const dryRun = options.dryRun;
   if (action.type === 'comment') {
@@ -3357,12 +3410,12 @@ function applyAction(action, options = {}) {
   }
 
   if (action.type === 'review-approved-merge') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
+    mergePullRequest(action.number, { dryRun });
     return;
   }
 
   if (action.type === 'merge-pr') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
+    mergePullRequest(action.number, { dryRun });
     return;
   }
 
@@ -3388,9 +3441,7 @@ function applyAction(action, options = {}) {
       return;
     }
     if (review?.decision === 'merge') {
-      gh(['pr', 'merge', String(action.number), '--squash'], {
-        dryRun,
-      });
+      mergePullRequest(action.number, { dryRun });
       return;
     }
     console.log(`Project-manager review required for PR #${action.number}.`);
@@ -3527,6 +3578,7 @@ module.exports = {
   hydrateSnapshot,
   latestRebaseNoop,
   lowLoadEligibleEntries,
+  mergePullRequest,
   planIssueRoute,
   planLowLoadRoute,
   planPrRoute,
