@@ -2329,6 +2329,7 @@ function withPm66FakeGh(options, run) {
     PM66_MERGE_LOG: process.env.PM66_MERGE_LOG,
     PM66_MERGE_EXIT: process.env.PM66_MERGE_EXIT,
     PM66_MERGE_STDERR: process.env.PM66_MERGE_STDERR,
+    PM66_UPDATE_EXIT: process.env.PM66_UPDATE_EXIT,
   };
   pm66Fs.writeFileSync(viewFile, options.view ?? '');
   if (!options.noGh) {
@@ -2336,6 +2337,10 @@ function withPm66FakeGh(options, run) {
       path.join(dir, 'gh'),
       [
         '#!/bin/bash',
+        'if [ "$1" = "pr" ] && [ "$2" = "update-branch" ]; then',
+        '  echo "$*" >> "$PM66_MERGE_LOG"',
+        '  exit "$PM66_UPDATE_EXIT"',
+        'fi',
         'if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then',
         '  echo "$*" >> "$PM66_MERGE_LOG"',
         '  [ -n "$PM66_MERGE_STDERR" ] && printf \'%s\\n\' "$PM66_MERGE_STDERR" >&2',
@@ -2359,6 +2364,7 @@ function withPm66FakeGh(options, run) {
   process.env.PM66_MERGE_LOG = mergeLog;
   process.env.PM66_MERGE_EXIT = String(options.mergeExit ?? 0);
   process.env.PM66_MERGE_STDERR = options.mergeStderr ?? '';
+  process.env.PM66_UPDATE_EXIT = String(options.updateExit ?? 0);
   const readMerges = () => {
     try {
       return pm66Fs.readFileSync(mergeLog, 'utf8');
@@ -2428,7 +2434,7 @@ test('PM66: mergePullRequest skips a conflicting PR even with a CLEAN status', (
 });
 
 test('PM66: mergePullRequest skips unmergeable mergeStateStatus values', () => {
-  for (const mergeStateStatus of ['DIRTY', 'DRAFT', 'UNKNOWN', 'BEHIND']) {
+  for (const mergeStateStatus of ['DIRTY', 'DRAFT', 'UNKNOWN']) {
     withPm66FakeGh(
       {
         view: `{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"${mergeStateStatus}"}`,
@@ -2439,6 +2445,62 @@ test('PM66: mergePullRequest skips unmergeable mergeStateStatus values', () => {
       },
     );
   }
+});
+
+test('PM66: a BEHIND PR gets a branch update instead of an endless skip', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND"}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.match(merges(), /pr update-branch 1183/);
+      assert.ok(!/pr merge 1183/.test(merges()));
+    },
+  );
+});
+
+test('PM66: a rejected branch update is non-fatal and does not merge', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND"}',
+      updateExit: 1,
+    },
+    (merges) => {
+      assert.doesNotThrow(() => mergePullRequest(1183));
+      assert.match(merges(), /pr update-branch 1183/);
+      assert.ok(!/pr merge 1183/.test(merges()));
+    },
+  );
+});
+
+test('PM66: a permanently broken merge pipeline fails the step', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+      mergeExit: 1,
+      mergeStderr: 'Squash merges are disabled for this repository',
+    },
+    () => {
+      const warnings = [];
+      const savedWarn = console.warn;
+      const savedExitCode = process.exitCode;
+      let exitCodeAfterMerge;
+      console.warn = (message) => warnings.push(String(message));
+      try {
+        mergePullRequest(1183);
+        exitCodeAfterMerge = process.exitCode;
+      } finally {
+        console.warn = savedWarn;
+        process.exitCode = savedExitCode;
+      }
+      assert.ok(
+        warnings.some((line) => line.includes('failed permanently')),
+        `expected a permanent-failure marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.equal(exitCodeAfterMerge, 1);
+    },
+  );
 });
 
 test('PM66: a JSON null pr view is a skip, not a crash', () => {

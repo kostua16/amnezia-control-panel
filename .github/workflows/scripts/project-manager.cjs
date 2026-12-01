@@ -3302,6 +3302,8 @@ function upsertPrStateComment(number, body, options = {}) {
 // not a blocklist: BEHIND (branch protection demands up-to-date branches) is
 // rejected by `gh pr merge` every cycle until the PR is updated, and any
 // unlisted or unknown status is safer to re-check next cycle than to merge.
+// BEHIND is handled separately below: the head is updated first so a stale
+// branch has a recovery path instead of being skipped forever.
 const MERGEABLE_STATES = new Set(['CLEAN', 'HAS_HOOKS', 'UNSTABLE']);
 
 // `gh pr merge` failure signatures no cycle can fix: missing or
@@ -3313,7 +3315,7 @@ const PERMANENT_MERGE_FAILURES = [
   /Resource not accessible/i,
   /Bad credentials/i,
   /gh auth/i,
-  /squash merg\w* (is )?disabl/i,
+  /squash merg\w* (is |are )?disabl/i,
   /merge method .*not (allowed|enabled)/i,
   /unknown flag/i,
   /Usage: gh/i,
@@ -3349,6 +3351,30 @@ function mergePullRequest(number, options = {}) {
   const mergeable = String(view.mergeable ?? 'UNKNOWN');
   const mergeStateStatus = String(view.mergeStateStatus ?? 'UNKNOWN');
   if (
+    state === 'OPEN' &&
+    mergeable === 'MERGEABLE' &&
+    mergeStateStatus === 'BEHIND'
+  ) {
+    // BEHIND only blocks the merge when branch protection demands up-to-date
+    // branches; no other lane in this automation updates a stale head, so
+    // without this attempt a ready PR would be skipped every cycle until a
+    // human intervenes. Requesting an update gives the next cycle a CLEAN
+    // (or CONFLICTING → /rebase lane) PR instead. A failed update must not
+    // abort the plan — it leaves the PR BEHIND for the next cycle to retry.
+    try {
+      gh(['pr', 'update-branch', String(number)]);
+      console.log(
+        `project-manager: requested branch update for PR #${number} (mergeStateStatus=BEHIND)`,
+      );
+    } catch (error) {
+      const detail = String(error?.stderr ?? error?.message ?? '');
+      console.warn(
+        `project-manager: branch update for PR #${number} rejected: ${detail.split('\n')[0].trim()}`,
+      );
+    }
+    return;
+  }
+  if (
     state !== 'OPEN' ||
     mergeable !== 'MERGEABLE' ||
     !MERGEABLE_STATES.has(mergeStateStatus)
@@ -3365,9 +3391,13 @@ function mergePullRequest(number, options = {}) {
     // failure between the pre-check and the merge request, and the next
     // cycle re-evaluates the PR. Permanent failures cannot be fixed by
     // retrying, so they carry a distinct marker plus the gh exit status for
-    // workflow-log diagnosis instead of silently retrying forever.
+    // workflow-log diagnosis, and they mark the step failed via exitCode —
+    // swallowing them whole would let a broken merge pipeline (missing
+    // contents: write, squash disabled, no gh binary) read as healthy while
+    // exitCode, not a throw, keeps the remaining plan actions applying.
     const detail = String(error?.stderr ?? error?.message ?? '');
     const permanent = PERMANENT_MERGE_FAILURES.some((re) => re.test(detail));
+    if (permanent) process.exitCode = 1;
     const status = error?.status
       ? ` (exit ${error.status})`
       : error?.code
