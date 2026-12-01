@@ -2330,6 +2330,7 @@ function withPm66FakeGh(options, run) {
     PM66_MERGE_EXIT: process.env.PM66_MERGE_EXIT,
     PM66_MERGE_STDERR: process.env.PM66_MERGE_STDERR,
     PM66_UPDATE_EXIT: process.env.PM66_UPDATE_EXIT,
+    PM66_UPDATE_STDERR: process.env.PM66_UPDATE_STDERR,
   };
   pm66Fs.writeFileSync(viewFile, options.view ?? '');
   if (!options.noGh) {
@@ -2339,6 +2340,7 @@ function withPm66FakeGh(options, run) {
         '#!/bin/bash',
         'if [ "$1" = "pr" ] && [ "$2" = "update-branch" ]; then',
         '  echo "$*" >> "$PM66_MERGE_LOG"',
+        '  [ -n "$PM66_UPDATE_STDERR" ] && printf \'%s\\n\' "$PM66_UPDATE_STDERR" >&2',
         '  exit "$PM66_UPDATE_EXIT"',
         'fi',
         'if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then',
@@ -2365,6 +2367,7 @@ function withPm66FakeGh(options, run) {
   process.env.PM66_MERGE_EXIT = String(options.mergeExit ?? 0);
   process.env.PM66_MERGE_STDERR = options.mergeStderr ?? '';
   process.env.PM66_UPDATE_EXIT = String(options.updateExit ?? 0);
+  process.env.PM66_UPDATE_STDERR = options.updateStderr ?? '';
   const readMerges = () => {
     try {
       return pm66Fs.readFileSync(mergeLog, 'utf8');
@@ -2474,31 +2477,141 @@ test('PM66: a rejected branch update is non-fatal and does not merge', () => {
   );
 });
 
-test('PM66: a permanently broken merge pipeline fails the step', () => {
+test('PM66: a policy-permanent branch update rejection is recorded on the PR', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND"}',
+      updateExit: 1,
+      updateStderr: 'Resource not accessible by integration',
+    },
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('failed permanently')),
+        `expected a permanent-failure marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.match(merges(), /pr update-branch 1183/);
+      assert.match(merges(), /pr comment 1183/);
+      assert.ok(!/pr merge 1183/.test(merges()));
+      assert.equal(exitCodeAfter, undefined);
+    },
+  );
+});
+
+test('PM66: a BEHIND PR with running checks defers the branch update', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND","statusCheckRollup":[{"__typename":"CheckRun","status":"IN_PROGRESS"}]}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.equal(merges(), '');
+    },
+  );
+});
+
+// Captures console.warn/console.log lines and the post-run process.exitCode
+// while restoring all of them, so tests of permanent-failure handling cannot
+// leak a failed exit code into the test process.
+function pm66CaptureWarns(run) {
+  const lines = [];
+  const savedWarn = console.warn;
+  const savedLog = console.log;
+  const savedExitCode = process.exitCode;
+  let exitCodeAfter;
+  const record = (message) => lines.push(String(message));
+  console.warn = record;
+  console.log = record;
+  try {
+    run();
+    exitCodeAfter = process.exitCode;
+  } finally {
+    console.warn = savedWarn;
+    console.log = savedLog;
+    process.exitCode = savedExitCode;
+  }
+  return { warnings: lines, exitCodeAfter };
+}
+
+test('PM66: a policy-permanent merge failure is recorded on the PR, not the step', () => {
   withPm66FakeGh(
     {
       view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
       mergeExit: 1,
       mergeStderr: 'Squash merges are disabled for this repository',
     },
-    () => {
-      const warnings = [];
-      const savedWarn = console.warn;
-      const savedExitCode = process.exitCode;
-      let exitCodeAfterMerge;
-      console.warn = (message) => warnings.push(String(message));
-      try {
-        mergePullRequest(1183);
-        exitCodeAfterMerge = process.exitCode;
-      } finally {
-        console.warn = savedWarn;
-        process.exitCode = savedExitCode;
-      }
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
       assert.ok(
         warnings.some((line) => line.includes('failed permanently')),
         `expected a permanent-failure marker, got: ${warnings.join(' | ')}`,
       );
-      assert.equal(exitCodeAfterMerge, 1);
+      assert.match(merges(), /pr merge 1183 --squash/);
+      assert.match(merges(), /pr comment 1183/);
+      assert.equal(exitCodeAfter, undefined);
+    },
+  );
+});
+
+test('PM66: an auth-permanent merge failure fails the step without a PR comment', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+      mergeExit: 1,
+      mergeStderr: 'gh: Bad credentials',
+    },
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('failed permanently')),
+        `expected a permanent-failure marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.match(merges(), /pr merge 1183 --squash/);
+      assert.ok(!/pr comment 1183/.test(merges()));
+      assert.equal(exitCodeAfter, 1);
+    },
+  );
+});
+
+test('PM66: a recorded permanent failure is not reposted on later cycles', () => {
+  withPm66FakeGh(
+    {
+      view: JSON.stringify({
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN',
+        comments: [
+          {
+            body: [
+              '<!-- project-manager-permanent-failure -->',
+              '',
+              'Project-manager could not merge this PR, and retrying cannot fix it:',
+              '',
+              '`Squash merges are disabled for this repository`',
+            ].join('\n'),
+          },
+        ],
+      }),
+      mergeExit: 1,
+      mergeStderr: 'Squash merges are disabled for this repository',
+    },
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('already recorded')),
+        `expected a dedup marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.match(merges(), /pr merge 1183 --squash/);
+      assert.ok(!/pr comment 1183/.test(merges()));
+      assert.equal(exitCodeAfter, undefined);
     },
   );
 });
