@@ -3298,11 +3298,26 @@ function upsertPrStateComment(number, body, options = {}) {
   gh(['pr', 'comment', String(number), '--body', body]);
 }
 
-// mergeStateStatus values that must never be sent a merge request this cycle.
-// BLOCKED (failing required checks) and DIRTY (conflicts) are hard rejections,
-// DRAFT is not mergeable at all, and UNKNOWN means GitHub is still computing
-// mergeability — retrying next cycle is safer than racing the computation.
-const NOT_MERGEABLE_STATES = new Set(['BLOCKED', 'DIRTY', 'DRAFT', 'UNKNOWN']);
+// mergeStateStatus values GitHub accepts a merge request for. An allowlist,
+// not a blocklist: BEHIND (branch protection demands up-to-date branches) is
+// rejected by `gh pr merge` every cycle until the PR is updated, and any
+// unlisted or unknown status is safer to re-check next cycle than to merge.
+const MERGEABLE_STATES = new Set(['CLEAN', 'HAS_HOOKS', 'UNSTABLE']);
+
+// `gh pr merge` failure signatures no cycle can fix: missing or
+// underprivileged token, squash merges disabled by repo policy, or no gh
+// binary at all. They are logged with a distinct marker so a permanently
+// broken merge pipeline cannot hide among transient view→merge races.
+const PERMANENT_MERGE_FAILURES = [
+  /ENOENT/i,
+  /Resource not accessible/i,
+  /Bad credentials/i,
+  /gh auth/i,
+  /squash merg\w* (is )?disabl/i,
+  /merge method .*not (allowed|enabled)/i,
+  /unknown flag/i,
+  /Usage: gh/i,
+];
 
 // Direct merges must verify mergeability first: a policy-blocked PR (e.g.
 // failing required statuses → mergeStateStatus BLOCKED) makes `gh pr merge`
@@ -3314,39 +3329,54 @@ function mergePullRequest(number, options = {}) {
     console.log(`[dry-run] gh pr merge ${number} --squash`);
     return;
   }
-  const view = ghJson(
-    [
-      'pr',
-      'view',
-      String(number),
-      '--json',
-      'state,mergeable,mergeStateStatus',
-    ],
-    {},
-  );
+  // ghJson substitutes {} only when the gh call throws; a successful call
+  // printing JSON null would make view.state throw below and abort the whole
+  // plan step — the exact failure this guard exists to prevent.
+  const view =
+    ghJson(
+      [
+        'pr',
+        'view',
+        String(number),
+        '--json',
+        'state,mergeable,mergeStateStatus',
+      ],
+      {},
+    ) ?? {};
   const state = String(view.state ?? 'unknown');
+  // `--json mergeable` is the string enum MERGEABLE/CONFLICTING/UNKNOWN, not
+  // a boolean: CONFLICTING and UNKNOWN both mean "not mergeable this cycle".
+  const mergeable = String(view.mergeable ?? 'UNKNOWN');
   const mergeStateStatus = String(view.mergeStateStatus ?? 'UNKNOWN');
   if (
     state !== 'OPEN' ||
-    view.mergeable === false ||
-    NOT_MERGEABLE_STATES.has(mergeStateStatus)
+    mergeable !== 'MERGEABLE' ||
+    !MERGEABLE_STATES.has(mergeStateStatus)
   ) {
     console.warn(
-      `project-manager: skipping merge of PR #${number}: state=${state} mergeable=${view.mergeable ?? 'unknown'} mergeStateStatus=${mergeStateStatus}`,
+      `project-manager: skipping merge of PR #${number}: state=${state} mergeable=${mergeable} mergeStateStatus=${mergeStateStatus}`,
     );
     return;
   }
   try {
     gh(['pr', 'merge', String(number), '--squash']);
   } catch (error) {
-    // The view→merge race: a required check can flip to failure between the
-    // pre-check and the merge request. Log and move on, do not crash the step.
+    // Most rejections are the view→merge race: a required check flips to
+    // failure between the pre-check and the merge request, and the next
+    // cycle re-evaluates the PR. Permanent failures cannot be fixed by
+    // retrying, so they carry a distinct marker plus the gh exit status for
+    // workflow-log diagnosis instead of silently retrying forever.
+    const detail = String(error?.stderr ?? error?.message ?? '');
+    const permanent = PERMANENT_MERGE_FAILURES.some((re) => re.test(detail));
+    const status = error?.status
+      ? ` (exit ${error.status})`
+      : error?.code
+        ? ` (${error.code})`
+        : '';
     console.warn(
-      `project-manager: merge of PR #${number} rejected: ${String(
-        error?.stderr ?? error?.message ?? '',
-      )
-        .split('\n')[0]
-        .trim()}`,
+      `project-manager: merge of PR #${number} ${
+        permanent ? 'failed permanently' : 'rejected, will retry next cycle'
+      }: ${detail.split('\n')[0].trim()}${status}`,
     );
   }
 }
@@ -3565,6 +3595,7 @@ module.exports = {
   PR_PRODUCER_REGISTRY,
   STATE_MARKER,
   alignmentActionsForDecision,
+  applyAction,
   attachRepairRunsToPullRequest,
   buildPlan,
   classifyPrForAlignment,
