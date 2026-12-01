@@ -6,6 +6,7 @@ const path = require('node:path');
 const {
   PR_PRODUCER_REGISTRY,
   alignmentActionsForDecision,
+  applyAction,
   attachRepairRunsToPullRequest,
   buildPlan,
   classifyPrForAlignment,
@@ -16,6 +17,7 @@ const {
   firstKnownCheckStatus,
   detectPrProducingWorkflows,
   duplicateAutomationPrActions,
+  mergePullRequest,
   parseFixReviewSummaryComment,
   parseRebaseSummaryComment,
   parseReviewJson,
@@ -2302,4 +2304,377 @@ test('PM65b: CI job failures do not trigger the policy rerun lane', () => {
     { now: NOW, workflowRuns: [] },
   );
   assert.equal(action?.actionKey, 'fix');
+});
+
+// ── PM66: direct merges must tolerate policy-blocked PRs ─────────────
+// A fake `gh` first on PATH answers `pr view` from a canned file and
+// records every `pr merge` and `pr comment` invocation to a log, so no
+// test talks to GitHub. Fixtures model `--json` fields with their real
+// shapes: `mergeable` is the string enum MERGEABLE/CONFLICTING/UNKNOWN.
+// Mirrors the run-45108203957 failure: an unconditional
+// `gh pr merge --squash` on a BLOCKED PR crashed the whole plan step.
+
+const pm66Fs = require('node:fs');
+const pm66Os = require('node:os');
+
+function withPm66FakeGh(options, run) {
+  const dir = pm66Fs.mkdtempSync(path.join(pm66Os.tmpdir(), 'pm66-gh-'));
+  const viewFile = path.join(dir, 'view.json');
+  const mergeLog = path.join(dir, 'merges.log');
+  const saved = {
+    PATH: process.env.PATH,
+    PM66_VIEW_FILE: process.env.PM66_VIEW_FILE,
+    PM66_VIEW_EXIT: process.env.PM66_VIEW_EXIT,
+    PM66_VIEW_STDERR: process.env.PM66_VIEW_STDERR,
+    PM66_MERGE_LOG: process.env.PM66_MERGE_LOG,
+    PM66_MERGE_EXIT: process.env.PM66_MERGE_EXIT,
+    PM66_MERGE_STDERR: process.env.PM66_MERGE_STDERR,
+    PM66_UPDATE_EXIT: process.env.PM66_UPDATE_EXIT,
+    PM66_UPDATE_STDERR: process.env.PM66_UPDATE_STDERR,
+  };
+  pm66Fs.writeFileSync(viewFile, options.view ?? '');
+  if (!options.noGh) {
+    pm66Fs.writeFileSync(
+      path.join(dir, 'gh'),
+      [
+        '#!/bin/bash',
+        'if [ "$1" = "pr" ] && [ "$2" = "update-branch" ]; then',
+        '  echo "$*" >> "$PM66_MERGE_LOG"',
+        '  [ -n "$PM66_UPDATE_STDERR" ] && printf \'%s\\n\' "$PM66_UPDATE_STDERR" >&2',
+        '  exit "$PM66_UPDATE_EXIT"',
+        'fi',
+        'if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then',
+        '  echo "$*" >> "$PM66_MERGE_LOG"',
+        '  [ -n "$PM66_MERGE_STDERR" ] && printf \'%s\\n\' "$PM66_MERGE_STDERR" >&2',
+        '  exit "$PM66_MERGE_EXIT"',
+        'fi',
+        'if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then',
+        '  echo "$*" >> "$PM66_MERGE_LOG"',
+        '  exit 0',
+        'fi',
+        '[ -n "$PM66_VIEW_STDERR" ] && printf \'%s\\n\' "$PM66_VIEW_STDERR" >&2',
+        'cat "$PM66_VIEW_FILE"',
+        'exit "$PM66_VIEW_EXIT"',
+      ].join('\n'),
+      { mode: 0o700 },
+    );
+  }
+  process.env.PATH = `${dir}${path.delimiter}${saved.PATH}`;
+  process.env.PM66_VIEW_FILE = viewFile;
+  process.env.PM66_VIEW_EXIT = String(options.viewExit ?? 0);
+  process.env.PM66_VIEW_STDERR = options.viewStderr ?? '';
+  process.env.PM66_MERGE_LOG = mergeLog;
+  process.env.PM66_MERGE_EXIT = String(options.mergeExit ?? 0);
+  process.env.PM66_MERGE_STDERR = options.mergeStderr ?? '';
+  process.env.PM66_UPDATE_EXIT = String(options.updateExit ?? 0);
+  process.env.PM66_UPDATE_STDERR = options.updateStderr ?? '';
+  const readMerges = () => {
+    try {
+      return pm66Fs.readFileSync(mergeLog, 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  try {
+    return run(readMerges);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    pm66Fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('PM66: mergePullRequest skips a policy-blocked PR instead of crashing', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED"}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.equal(merges(), '');
+    },
+  );
+});
+
+test('PM66: mergePullRequest still merges a clean PR with squash', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.match(merges(), /pr merge 1183 --squash/);
+    },
+  );
+});
+
+test('PM66: merge rejection in the view-to-merge race is non-fatal', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+      mergeExit: 1,
+      mergeStderr: 'the base branch policy prohibits the merge',
+    },
+    (merges) => {
+      assert.doesNotThrow(() => mergePullRequest(1183));
+      assert.match(merges(), /pr merge 1183 --squash/);
+    },
+  );
+});
+
+test('PM66: mergePullRequest skips a conflicting PR even with a CLEAN status', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"CONFLICTING","mergeStateStatus":"CLEAN"}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.equal(merges(), '');
+    },
+  );
+});
+
+test('PM66: mergePullRequest skips unmergeable mergeStateStatus values', () => {
+  for (const mergeStateStatus of ['DIRTY', 'DRAFT', 'UNKNOWN']) {
+    withPm66FakeGh(
+      {
+        view: `{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"${mergeStateStatus}"}`,
+      },
+      (merges) => {
+        mergePullRequest(1183);
+        assert.equal(merges(), '', mergeStateStatus);
+      },
+    );
+  }
+});
+
+test('PM66: a BEHIND PR gets a branch update instead of an endless skip', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND"}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.match(merges(), /pr update-branch 1183/);
+      assert.ok(!/pr merge 1183/.test(merges()));
+    },
+  );
+});
+
+test('PM66: a rejected branch update is non-fatal and does not merge', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND"}',
+      updateExit: 1,
+    },
+    (merges) => {
+      assert.doesNotThrow(() => mergePullRequest(1183));
+      assert.match(merges(), /pr update-branch 1183/);
+      assert.ok(!/pr merge 1183/.test(merges()));
+    },
+  );
+});
+
+test('PM66: a policy-permanent branch update rejection is recorded on the PR', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND"}',
+      updateExit: 1,
+      updateStderr: 'Resource not accessible by integration',
+    },
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('failed permanently')),
+        `expected a permanent-failure marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.match(merges(), /pr update-branch 1183/);
+      assert.match(merges(), /pr comment 1183/);
+      assert.ok(!/pr merge 1183/.test(merges()));
+      assert.equal(exitCodeAfter, undefined);
+    },
+  );
+});
+
+test('PM66: a BEHIND PR with running checks defers the branch update', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BEHIND","statusCheckRollup":[{"__typename":"CheckRun","status":"IN_PROGRESS"}]}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.equal(merges(), '');
+    },
+  );
+});
+
+// Captures console.warn/console.log lines and the post-run process.exitCode
+// while restoring all of them, so tests of permanent-failure handling cannot
+// leak a failed exit code into the test process.
+function pm66CaptureWarns(run) {
+  const lines = [];
+  const savedWarn = console.warn;
+  const savedLog = console.log;
+  const savedExitCode = process.exitCode;
+  let exitCodeAfter;
+  const record = (message) => lines.push(String(message));
+  console.warn = record;
+  console.log = record;
+  try {
+    run();
+    exitCodeAfter = process.exitCode;
+  } finally {
+    console.warn = savedWarn;
+    console.log = savedLog;
+    process.exitCode = savedExitCode;
+  }
+  return { warnings: lines, exitCodeAfter };
+}
+
+test('PM66: a policy-permanent merge failure is recorded on the PR, not the step', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+      mergeExit: 1,
+      mergeStderr: 'Squash merges are disabled for this repository',
+    },
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('failed permanently')),
+        `expected a permanent-failure marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.match(merges(), /pr merge 1183 --squash/);
+      assert.match(merges(), /pr comment 1183/);
+      assert.equal(exitCodeAfter, undefined);
+    },
+  );
+});
+
+test('PM66: an auth-permanent merge failure fails the step without a PR comment', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+      mergeExit: 1,
+      mergeStderr: 'gh: Bad credentials',
+    },
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('failed permanently')),
+        `expected a permanent-failure marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.match(merges(), /pr merge 1183 --squash/);
+      assert.ok(!/pr comment 1183/.test(merges()));
+      assert.equal(exitCodeAfter, 1);
+    },
+  );
+});
+
+test('PM66: a recorded permanent failure is not reposted on later cycles', () => {
+  withPm66FakeGh(
+    {
+      view: JSON.stringify({
+        state: 'OPEN',
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN',
+        comments: [
+          {
+            body: [
+              '<!-- project-manager-permanent-failure -->',
+              '',
+              'Project-manager could not merge this PR, and retrying cannot fix it:',
+              '',
+              '`Squash merges are disabled for this repository`',
+            ].join('\n'),
+          },
+        ],
+      }),
+      mergeExit: 1,
+      mergeStderr: 'Squash merges are disabled for this repository',
+    },
+    (merges) => {
+      const { warnings, exitCodeAfter } = pm66CaptureWarns(() =>
+        mergePullRequest(1183),
+      );
+      assert.ok(
+        warnings.some((line) => line.includes('already recorded')),
+        `expected a dedup marker, got: ${warnings.join(' | ')}`,
+      );
+      assert.match(merges(), /pr merge 1183 --squash/);
+      assert.ok(!/pr comment 1183/.test(merges()));
+      assert.equal(exitCodeAfter, undefined);
+    },
+  );
+});
+
+test('PM66: a JSON null pr view is a skip, not a crash', () => {
+  withPm66FakeGh({ view: 'null' }, (merges) => {
+    assert.doesNotThrow(() => mergePullRequest(1183));
+    assert.equal(merges(), '');
+  });
+});
+
+test('PM66: a rejected merge does not abort the remaining plan actions', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+      mergeExit: 1,
+      mergeStderr: 'the base branch policy prohibits the merge',
+    },
+    (merges) => {
+      assert.doesNotThrow(() =>
+        applyAction({ type: 'merge-pr', number: 1183 }),
+      );
+      applyAction({
+        type: 'comment',
+        target: 'pr',
+        number: 1183,
+        body: 'plan continues after a rejected merge',
+      });
+      assert.match(merges(), /pr merge 1183 --squash/);
+      assert.match(merges(), /pr comment 1183/);
+    },
+  );
+});
+
+test('PM66: mergePullRequest skips merged PRs and unresolvable views', () => {
+  withPm66FakeGh(
+    {
+      view: '{"state":"MERGED","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"}',
+    },
+    (merges) => {
+      mergePullRequest(1183);
+      assert.equal(merges(), '');
+    },
+  );
+  withPm66FakeGh(
+    {
+      view: '',
+      viewExit: 1,
+      viewStderr: 'GraphQL: Could not resolve to a PullRequest',
+    },
+    (merges) => {
+      mergePullRequest(4242);
+      assert.equal(merges(), '');
+    },
+  );
+});
+
+test('PM66: mergePullRequest dry-run never spawns gh', () => {
+  withPm66FakeGh(
+    { noGh: true, view: '', viewExit: 1, viewStderr: 'must not be read' },
+    (merges) => {
+      assert.doesNotThrow(() => mergePullRequest(1183, { dryRun: true }));
+      assert.equal(merges(), '');
+    },
+  );
 });

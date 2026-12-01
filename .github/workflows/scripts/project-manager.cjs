@@ -3298,6 +3298,229 @@ function upsertPrStateComment(number, body, options = {}) {
   gh(['pr', 'comment', String(number), '--body', body]);
 }
 
+// mergeStateStatus values GitHub accepts a merge request for. An allowlist,
+// not a blocklist: BEHIND (branch protection demands up-to-date branches) is
+// rejected by `gh pr merge` every cycle until the PR is updated, and any
+// unlisted or unknown status is safer to re-check next cycle than to merge.
+// BEHIND is handled separately below: the head is updated first so a stale
+// branch has a recovery path instead of being skipped forever.
+const MERGEABLE_STATES = new Set(['CLEAN', 'HAS_HOOKS', 'UNSTABLE']);
+
+// `gh` failure signatures no cycle can fix, split by who can act on them.
+// Pipeline failures (broken token, missing or ancient gh binary) make every
+// gh call of the run suspect, so they fail the step and the queue-manager
+// escalation names the real culprit. Policy failures (squash disabled,
+// permission refused for this PR) leave the queue manager healthy — failing
+// the step would open "[project-manager] Queue manager workflow failed" and
+// route auto-fix at a scheduler that cannot fix a repo merge setting — so
+// they are recorded on the affected PR instead.
+const PERMANENT_PIPELINE_FAILURES = [
+  /ENOENT/i,
+  /Bad credentials/i,
+  /gh auth/i,
+  /unknown flag/i,
+  /Usage: gh/i,
+];
+
+const PERMANENT_POLICY_FAILURES = [
+  /Resource not accessible/i,
+  /squash merg\w* (is |are )?disabl/i,
+  /merge method .*not (allowed|enabled)/i,
+];
+
+function permanentFailureClass(detail) {
+  if (PERMANENT_PIPELINE_FAILURES.some((re) => re.test(detail))) {
+    return 'pipeline';
+  }
+  return PERMANENT_POLICY_FAILURES.some((re) => re.test(detail))
+    ? 'policy'
+    : null;
+}
+
+const PERMANENT_FAILURE_MARKER = '<!-- project-manager-permanent-failure -->';
+
+// Records a permanent policy failure on the PR itself — the one place an
+// operator already looks — deduped per distinct failure line so scheduled
+// cycles cannot spam the thread while the setting stays broken.
+function reportPermanentMergeFailure(number, action, detail) {
+  const firstLine = detail.split('\n')[0].trim();
+  try {
+    const view =
+      ghJson(['pr', 'view', String(number), '--json', 'comments'], {}) ?? {};
+    const alreadyRecorded = (view.comments ?? []).some(
+      (comment) =>
+        String(comment?.body ?? '').includes(PERMANENT_FAILURE_MARKER) &&
+        String(comment?.body ?? '').includes(firstLine),
+    );
+    if (alreadyRecorded) {
+      console.log(
+        `project-manager: permanent ${action} failure for PR #${number} already recorded on the PR`,
+      );
+      return;
+    }
+    gh([
+      'pr',
+      'comment',
+      String(number),
+      '--body',
+      [
+        PERMANENT_FAILURE_MARKER,
+        '',
+        `Project-manager could not ${action} this PR, and retrying cannot fix it:`,
+        '',
+        `\`${firstLine}\``,
+        '',
+        'This points at a repository or PR setting (merge method, branch update permission, token scope) rather than a transient race. Please adjust the setting or merge manually.',
+      ].join('\n'),
+    ]);
+    console.warn(
+      `project-manager: recorded permanent ${action} failure for PR #${number} on the PR: ${firstLine}`,
+    );
+  } catch (error) {
+    // Recording must never abort the plan; the log line is the fallback
+    // when the comment itself cannot be posted.
+    const recordError = String(error?.stderr ?? error?.message ?? '');
+    console.warn(
+      `project-manager: could not record permanent ${action} failure for PR #${number} on the PR: ${recordError.split('\n')[0].trim()}`,
+    );
+  }
+}
+
+// Direct merges must verify mergeability first: a policy-blocked PR (e.g.
+// failing required statuses → mergeStateStatus BLOCKED) makes `gh pr merge`
+// exit non-zero, and the uncaught throw would abandon every remaining plan
+// action. A skipped or rejected merge is "not now" — the next project-manager
+// cycle re-evaluates the PR and the rest of the plan still applies.
+function mergePullRequest(number, options = {}) {
+  if (options.dryRun) {
+    console.log(`[dry-run] gh pr merge ${number} --squash`);
+    return;
+  }
+  // ghJson substitutes {} only when the gh call throws; a successful call
+  // printing JSON null would make view.state throw below and abort the whole
+  // plan step — the exact failure this guard exists to prevent.
+  const view =
+    ghJson(
+      [
+        'pr',
+        'view',
+        String(number),
+        '--json',
+        'state,mergeable,mergeStateStatus,statusCheckRollup',
+      ],
+      {},
+    ) ?? {};
+  const state = String(view.state ?? 'unknown');
+  // `--json mergeable` is the string enum MERGEABLE/CONFLICTING/UNKNOWN, not
+  // a boolean: CONFLICTING and UNKNOWN both mean "not mergeable this cycle".
+  const mergeable = String(view.mergeable ?? 'UNKNOWN');
+  const mergeStateStatus = String(view.mergeStateStatus ?? 'UNKNOWN');
+  if (
+    state === 'OPEN' &&
+    mergeable === 'MERGEABLE' &&
+    mergeStateStatus === 'BEHIND'
+  ) {
+    // BEHIND only blocks the merge when branch protection demands up-to-date
+    // branches; no other lane in this automation updates a stale head, so
+    // without this attempt a ready PR would be skipped every cycle until a
+    // human intervenes. Requesting an update gives the next cycle a CLEAN
+    // (or CONFLICTING → /rebase lane) PR instead.
+    // Churn guard: updating while checks from the previous update are still
+    // running would restart them on every cycle of a fast-moving base
+    // branch. Defer until the current checks have finished — by then the PR
+    // is only still BEHIND when main genuinely advanced again.
+    const rollup = Array.isArray(view.statusCheckRollup)
+      ? view.statusCheckRollup
+      : [];
+    const checksRunning = rollup.some((check) => {
+      const checkStatus = String(check?.status ?? '').toUpperCase();
+      const checkState = String(check?.state ?? '').toUpperCase();
+      return (
+        checkStatus === 'QUEUED' ||
+        checkStatus === 'IN_PROGRESS' ||
+        checkState === 'PENDING' ||
+        checkState === 'EXPECTED'
+      );
+    });
+    if (checksRunning) {
+      console.log(
+        `project-manager: PR #${number} is BEHIND but its checks are still running; deferring the branch update so it cannot restart them`,
+      );
+      return;
+    }
+    try {
+      gh(['pr', 'update-branch', String(number)]);
+      console.log(
+        `project-manager: requested branch update for PR #${number} (mergeStateStatus=BEHIND)`,
+      );
+    } catch (error) {
+      // A failed update must not abort the plan — it leaves the PR BEHIND
+      // for the next cycle to retry. Permanent failures (fork PR without
+      // maintainer edits, missing contents: write, branch protection that
+      // forbids the update) can never succeed on retry, so they carry the
+      // distinct marker and are escalated like merge failures: pipeline
+      // classes fail the step, policy classes are recorded on the PR.
+      const detail = String(error?.stderr ?? error?.message ?? '');
+      const permanent = permanentFailureClass(detail);
+      if (permanent === 'pipeline') process.exitCode = 1;
+      if (permanent === 'policy') {
+        reportPermanentMergeFailure(number, 'update the branch of', detail);
+      }
+      console.warn(
+        `project-manager: branch update for PR #${number} ${
+          permanent
+            ? `failed permanently${permanent === 'policy' ? ' (recorded on the PR)' : ''}`
+            : 'rejected, will retry next cycle'
+        }: ${detail.split('\n')[0].trim()}`,
+      );
+    }
+    return;
+  }
+  if (
+    state !== 'OPEN' ||
+    mergeable !== 'MERGEABLE' ||
+    !MERGEABLE_STATES.has(mergeStateStatus)
+  ) {
+    console.warn(
+      `project-manager: skipping merge of PR #${number}: state=${state} mergeable=${mergeable} mergeStateStatus=${mergeStateStatus}`,
+    );
+    return;
+  }
+  try {
+    gh(['pr', 'merge', String(number), '--squash']);
+  } catch (error) {
+    // Most rejections are the view→merge race: a required check flips to
+    // failure between the pre-check and the merge request, and the next
+    // cycle re-evaluates the PR. Permanent failures cannot be fixed by
+    // retrying, so they carry a distinct marker plus the gh exit status for
+    // workflow-log diagnosis. Pipeline classes (broken token, no gh binary)
+    // mark the step failed via exitCode; exitCode, not a throw, keeps the
+    // remaining plan actions applying. Policy classes are recorded on the
+    // PR — failing the step for them would let report-failure blame the
+    // queue manager and dispatch auto-fix for a repo setting no automation
+    // can change, while swallowing them whole would let a broken merge
+    // pipeline read as healthy.
+    const detail = String(error?.stderr ?? error?.message ?? '');
+    const permanent = permanentFailureClass(detail);
+    if (permanent === 'pipeline') process.exitCode = 1;
+    if (permanent === 'policy') {
+      reportPermanentMergeFailure(number, 'merge', detail);
+    }
+    const status = error?.status
+      ? ` (exit ${error.status})`
+      : error?.code
+        ? ` (${error.code})`
+        : '';
+    console.warn(
+      `project-manager: merge of PR #${number} ${
+        permanent
+          ? `failed permanently${permanent === 'policy' ? ' (recorded on the PR)' : ''}`
+          : 'rejected, will retry next cycle'
+      }: ${detail.split('\n')[0].trim()}${status}`,
+    );
+  }
+}
+
 function applyAction(action, options = {}) {
   const dryRun = options.dryRun;
   if (action.type === 'comment') {
@@ -3357,12 +3580,12 @@ function applyAction(action, options = {}) {
   }
 
   if (action.type === 'review-approved-merge') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
+    mergePullRequest(action.number, { dryRun });
     return;
   }
 
   if (action.type === 'merge-pr') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
+    mergePullRequest(action.number, { dryRun });
     return;
   }
 
@@ -3388,9 +3611,7 @@ function applyAction(action, options = {}) {
       return;
     }
     if (review?.decision === 'merge') {
-      gh(['pr', 'merge', String(action.number), '--squash'], {
-        dryRun,
-      });
+      mergePullRequest(action.number, { dryRun });
       return;
     }
     console.log(`Project-manager review required for PR #${action.number}.`);
@@ -3514,6 +3735,7 @@ module.exports = {
   PR_PRODUCER_REGISTRY,
   STATE_MARKER,
   alignmentActionsForDecision,
+  applyAction,
   attachRepairRunsToPullRequest,
   buildPlan,
   classifyPrForAlignment,
@@ -3527,6 +3749,7 @@ module.exports = {
   hydrateSnapshot,
   latestRebaseNoop,
   lowLoadEligibleEntries,
+  mergePullRequest,
   planIssueRoute,
   planLowLoadRoute,
   planPrRoute,
