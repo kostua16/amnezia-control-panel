@@ -44,9 +44,53 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+  # WHO-I09: with cancel-in-progress: false, a run slower than the hourly
+  # gap makes the next scheduled run queue behind it and then analyze a
+  # stale "past hour" window. Skip the stacked newcomer; the in-flight run
+  # is never cancelled. Dispatch is unaffected.
+  stacked-run-gate:
+    name: Stacked scheduled run gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Read-only gate (checkout + gh run list); do not hand it write scopes.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.stacked_check.outputs.skip }}
+    steps:
+      - name: Checkout for stacked-run gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - id: rest_counter
+        uses: ./.github/actions/log-rate-limit
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          label: workflow-health-stacked-run-gate
+          report-at-job-end: 'true'
+          rest-counter: 'true'
+
+      - name: Skip scheduled run stacked behind a previous run
+        id: stacked_check
+        shell: bash
+        env:
+          REST_COUNTER_PRELOAD: ${{ steps.rest_counter.outputs.rest-counter-preload }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          preload=()
+          if [[ -n "$REST_COUNTER_PRELOAD" && -r "$REST_COUNTER_PRELOAD" ]]; then
+            preload=(--require "$REST_COUNTER_PRELOAD")
+          fi
+          node "${preload[@]}" .github/workflows/scripts/skip-stale-scheduled-run.cjs \
+            --repo "${{ github.repository }}" \
+            --workflow workflow-health-optimize.yml \
+            --github-output "$GITHUB_OUTPUT"
+
   collect-runs:
-    needs: [fleet-gate]
-    if: needs.fleet-gate.outputs.skip != 'true'
+    needs: [fleet-gate, stacked-run-gate]
+    if: needs.fleet-gate.outputs.skip != 'true' && needs.stacked-run-gate.outputs.skip != 'true'
     name: Collect Workflow Runs
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -629,8 +673,8 @@ jobs:
           fi
 
   report-failure:
-    needs: [collect-runs, detect-flaky, optimize, report-queue-starvation]
-    if: ${{ always() && ((needs.collect-runs.result != 'success' && needs.collect-runs.result != 'skipped') || (needs.detect-flaky.result != 'success' && needs.detect-flaky.result != 'skipped') || (needs.optimize.result != 'success' && needs.optimize.result != 'skipped') || (needs.report-queue-starvation.result != 'success' && needs.report-queue-starvation.result != 'skipped')) }}
+    needs: [collect-runs, detect-flaky, optimize, report-queue-starvation, stacked-run-gate]
+    if: ${{ always() && ((needs.collect-runs.result != 'success' && needs.collect-runs.result != 'skipped') || (needs.detect-flaky.result != 'success' && needs.detect-flaky.result != 'skipped') || (needs.optimize.result != 'success' && needs.optimize.result != 'skipped') || (needs.report-queue-starvation.result != 'success' && needs.report-queue-starvation.result != 'skipped') || (needs.stacked-run-gate.result != 'success' && needs.stacked-run-gate.result != 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
