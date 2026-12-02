@@ -44,9 +44,40 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+  # WHO-I09: with cancel-in-progress: false, a run slower than the hourly
+  # gap makes the next scheduled run queue behind it and then analyze a
+  # stale "past hour" window. Skip the stacked newcomer; the in-flight run
+  # is never cancelled. Dispatch is unaffected.
+  stacked-run-gate:
+    name: Stacked scheduled run gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Read-only gate (checkout + gh run list); do not hand it write scopes.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.stacked_check.outputs.skip }}
+    steps:
+      - name: Checkout for stacked-run gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Skip scheduled run stacked behind a previous run
+        id: stacked_check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node .github/workflows/scripts/skip-stale-scheduled-run.cjs \
+            --repo "${{ github.repository }}" \
+            --workflow workflow-health-optimize.yml \
+            --github-output "$GITHUB_OUTPUT"
+
   collect-runs:
-    needs: [fleet-gate]
-    if: needs.fleet-gate.outputs.skip != 'true'
+    needs: [fleet-gate, stacked-run-gate]
+    if: needs.fleet-gate.outputs.skip != 'true' && needs.stacked-run-gate.outputs.skip != 'true'
     name: Collect Workflow Runs
     runs-on: ubuntu-latest
     timeout-minutes: 10
