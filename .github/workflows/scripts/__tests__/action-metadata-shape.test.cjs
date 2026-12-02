@@ -193,7 +193,11 @@ test('every opted-in step loads the preload without overriding runner Node optio
   const workflows = path.resolve(ACTIONS_DIR, '../workflows');
   const required = {
     'auto-pr-branch-cleanup.yml': ['cleanup-orphan-branches'],
-    'workflow-health-optimize.yml': ['detect-flaky', 'report-queue-starvation'],
+    'workflow-health-optimize.yml': [
+      'detect-flaky',
+      'report-queue-starvation',
+      'stacked-run-gate',
+    ],
   };
   let checked = 0;
   const files = fs

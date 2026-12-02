@@ -115,7 +115,21 @@ test('previous run still in_progress at gate time skips', () => {
 });
 
 test('every active gh status is treated as unfinished', () => {
-  for (const status of ACTIVE_STATUSES) {
+  // Hard-coded on purpose: reading the list back from ACTIVE_STATUSES
+  // would let a status removed from the constant silently shrink coverage.
+  const activeStatuses = [
+    'queued',
+    'in_progress',
+    'waiting',
+    'pending',
+    'requested',
+  ];
+  assert.deepEqual(
+    [...ACTIVE_STATUSES].sort(),
+    [...activeStatuses].sort(),
+    'ACTIVE_STATUSES must match the pinned gh status list',
+  );
+  for (const status of activeStatuses) {
     const result = decideSkip({
       event: 'schedule',
       runId: '2',
