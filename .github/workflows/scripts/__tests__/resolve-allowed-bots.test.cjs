@@ -181,19 +181,30 @@ test('workflow and action callers use profiles instead of hardcoded bot lists', 
             // The policy may be materialized either by a nested actions/checkout
             // (with.path + with.ref) or by plain `git show` from POLICY_SHA
             // (run + env), which avoids the runner post-step replay crash
-            // actions/runner#2816. Both must source it from github.workflow_sha.
+            // actions/runner#2816. Both forms must source it from the exact
+            // github.workflow_sha expression, and the git show form must read
+            // from that SHA and write both artifacts the resolver loads.
+            const policyJson =
+              '.git/workflow-bot-policy/.github/workflows/policy.json';
+            const policyResolver =
+              '.git/workflow-bot-policy/.github/workflows/scripts/resolve-allowed-bots.cjs';
             const materializesPolicy = prior.some((candidate) => {
-              const text = [
-                candidate.run,
-                candidate.with?.path,
-                candidate.with?.ref,
-                ...Object.values(candidate.env ?? {}),
-              ]
+              if (candidate.with?.path === '.git/workflow-bot-policy') {
+                return candidate.with?.ref === '${{ github.workflow_sha }}';
+              }
+              const envText = Object.values(candidate.env ?? {})
                 .filter((part) => typeof part === 'string')
                 .join('\n');
+              const run =
+                typeof candidate.run === 'string' ? candidate.run : '';
               return (
-                text.includes('workflow-bot-policy') &&
-                text.includes('github.workflow_sha')
+                envText.includes('${{ github.workflow_sha }}') &&
+                run.includes('$POLICY_SHA:.github/workflows/policy.json') &&
+                run.includes(
+                  '$POLICY_SHA:.github/workflows/scripts/resolve-allowed-bots.cjs',
+                ) &&
+                run.includes(policyJson) &&
+                run.includes(policyResolver)
               );
             });
             const resolver = prior.find(
