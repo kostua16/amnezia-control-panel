@@ -178,14 +178,28 @@ test('workflow and action callers use profiles instead of hardcoded bot lists', 
             value === '${{ steps.workflow-bot-policy.outputs.allowed_bots }}'
           ) {
             const prior = steps.slice(0, index);
-            const checkout = prior.find(
-              (candidate) =>
-                candidate.with?.path === '.git/workflow-bot-policy',
-            );
+            // The policy may be materialized either by a nested actions/checkout
+            // (with.path + with.ref) or by plain `git show` from POLICY_SHA
+            // (run + env), which avoids the runner post-step replay crash
+            // actions/runner#2816. Both must source it from github.workflow_sha.
+            const materializesPolicy = prior.some((candidate) => {
+              const text = [
+                candidate.run,
+                candidate.with?.path,
+                candidate.with?.ref,
+                ...Object.values(candidate.env ?? {}),
+              ]
+                .filter((part) => typeof part === 'string')
+                .join('\n');
+              return (
+                text.includes('workflow-bot-policy') &&
+                text.includes('github.workflow_sha')
+              );
+            });
             const resolver = prior.find(
               (candidate) => candidate.id === 'workflow-bot-policy',
             );
-            assert.equal(checkout?.with.ref, '${{ github.workflow_sha }}', rel);
+            assert.equal(materializesPolicy, true, rel);
             assert.match(resolver?.run ?? '', /resolve-allowed-bots\.cjs/, rel);
             assert.equal(step.with['allowed-bots-profile'], undefined, rel);
             continue;
