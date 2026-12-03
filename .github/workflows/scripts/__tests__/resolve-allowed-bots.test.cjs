@@ -178,14 +178,39 @@ test('workflow and action callers use profiles instead of hardcoded bot lists', 
             value === '${{ steps.workflow-bot-policy.outputs.allowed_bots }}'
           ) {
             const prior = steps.slice(0, index);
-            const checkout = prior.find(
-              (candidate) =>
-                candidate.with?.path === '.git/workflow-bot-policy',
-            );
+            // The policy may be materialized either by a nested actions/checkout
+            // (with.path + with.ref) or by plain `git show` from POLICY_SHA
+            // (run + env), which avoids the runner post-step replay crash
+            // actions/runner#2816. Both forms must source it from the exact
+            // github.workflow_sha expression, and the git show form must read
+            // from that SHA and write both artifacts the resolver loads.
+            const policyJson =
+              '.git/workflow-bot-policy/.github/workflows/policy.json';
+            const policyResolver =
+              '.git/workflow-bot-policy/.github/workflows/scripts/resolve-allowed-bots.cjs';
+            const materializesPolicy = prior.some((candidate) => {
+              if (candidate.with?.path === '.git/workflow-bot-policy') {
+                return candidate.with?.ref === '${{ github.workflow_sha }}';
+              }
+              const envText = Object.values(candidate.env ?? {})
+                .filter((part) => typeof part === 'string')
+                .join('\n');
+              const run =
+                typeof candidate.run === 'string' ? candidate.run : '';
+              return (
+                envText.includes('${{ github.workflow_sha }}') &&
+                run.includes('$POLICY_SHA:.github/workflows/policy.json') &&
+                run.includes(
+                  '$POLICY_SHA:.github/workflows/scripts/resolve-allowed-bots.cjs',
+                ) &&
+                run.includes(policyJson) &&
+                run.includes(policyResolver)
+              );
+            });
             const resolver = prior.find(
               (candidate) => candidate.id === 'workflow-bot-policy',
             );
-            assert.equal(checkout?.with.ref, '${{ github.workflow_sha }}', rel);
+            assert.equal(materializesPolicy, true, rel);
             assert.match(resolver?.run ?? '', /resolve-allowed-bots\.cjs/, rel);
             assert.equal(step.with['allowed-bots-profile'], undefined, rel);
             continue;

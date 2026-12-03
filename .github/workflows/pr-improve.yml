@@ -161,18 +161,25 @@ jobs:
         if: steps.metadata.outputs.should_analyze == 'true'
         uses: ./.github/actions/setup-bot-git
 
-      # The agent action may come from an older target branch.
-      - name: Check out workflow bot policy
+      # The agent action may come from an older target branch, so the policy is
+      # read from the workflow-file commit. Plain git instead of a nested
+      # actions/checkout: a checkout after local composite actions with post
+      # steps crashes runner post-step replay (actions/runner#2816,
+      # "Index was out of range"). fetch-depth: 0 above normally already has
+      # the commit locally; the cat-file precheck fetches it explicitly if a
+      # future shallow-fetch change drops it, instead of failing with an
+      # opaque "bad object".
+      - name: Materialize workflow bot policy
         if: steps.metadata.outputs.should_analyze == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .git/workflow-bot-policy
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /.github/workflows/policy.json
-            /.github/workflows/scripts/resolve-allowed-bots.cjs
+        env:
+          POLICY_SHA: ${{ github.workflow_sha }}
+        run: |
+          git cat-file -e "$POLICY_SHA^{commit}" ||
+            git fetch --no-tags origin "$POLICY_SHA"
+          rm -rf .git/workflow-bot-policy
+          mkdir -p .git/workflow-bot-policy/.github/workflows/scripts
+          git show "$POLICY_SHA:.github/workflows/policy.json" > .git/workflow-bot-policy/.github/workflows/policy.json
+          git show "$POLICY_SHA:.github/workflows/scripts/resolve-allowed-bots.cjs" > .git/workflow-bot-policy/.github/workflows/scripts/resolve-allowed-bots.cjs
 
       - name: Resolve workflow bot policy
         id: workflow-bot-policy
