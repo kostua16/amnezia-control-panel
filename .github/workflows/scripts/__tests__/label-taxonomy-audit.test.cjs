@@ -3,9 +3,12 @@
 // (MNT-E05).
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+const SCRIPT = path.join(__dirname, '..', 'label-taxonomy-audit.cjs');
 
 const {
   auditTaxonomy,
@@ -164,6 +167,11 @@ test('resolveMaxItems accepts positive integers and falls back to the default ot
   assert.equal(resolveMaxItems('abc'), 5000);
   assert.equal(resolveMaxItems('0'), 5000);
   assert.equal(resolveMaxItems('-5'), 5000);
+  // Partially numeric values must not lax-parse to a silent cap change.
+  assert.equal(resolveMaxItems('150abc'), 5000);
+  assert.equal(resolveMaxItems('5.9'), 5000);
+  assert.equal(resolveMaxItems('1e9'), 5000);
+  assert.equal(resolveMaxItems(''), 5000);
 });
 
 test('auditTaxonomy returns empty buckets on a clean taxonomy', () => {
@@ -302,6 +310,11 @@ test('renderReport suppresses the unused bucket when the scan is incomplete', ()
     report,
     /Scan incomplete — usage counts are understated, so zero-usage labels are not reported\./,
   );
+  // The title must not present the unreliable count as a real finding.
+  assert.match(
+    report,
+    /Unused policy labels \(0 issues\/PRs\): not assessed \(scan incomplete\)/,
+  );
   assert.doesNotMatch(report, /- `idle`/);
 });
 
@@ -375,6 +388,63 @@ test('emitAnnotations escapes names, warns about the scan, and skips unused whil
   assert.match(lines[0], /missingFromRepo has 1 entry: a%250Ab/);
   assert.doesNotMatch(lines[0], /a%0Ab/);
   assert.match(lines[1], /scan incomplete: usage counts may be understated/);
+});
+
+test('emitAnnotations escapes bare carriage returns in label names', () => {
+  const original = console.error;
+  const lines = [];
+  console.error = (line) => lines.push(String(line));
+  try {
+    emitAnnotations({
+      missingFromPolicy: [],
+      missingFromRepo: ['a\rb'],
+      unused: [],
+      drifted: [],
+    });
+  } finally {
+    console.error = original;
+  }
+  // A lone CR must not survive into the workflow-command line.
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /missingFromRepo has 1 entry: a%0Db/);
+  assert.doesNotMatch(lines[0], /\r/);
+});
+
+function runScript(args) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'label-taxonomy-'));
+  const file = path.join(dir, 'policy.json');
+  fs.writeFileSync(file, JSON.stringify({ nope: true }));
+  return spawnSync(
+    process.execPath,
+    ['--', SCRIPT, '--repo', 'o/r', '--policy-file', file, ...args],
+    { encoding: 'utf8' },
+  );
+}
+
+test('invalid --max-items values warn instead of silently changing the cap', () => {
+  const lax = runScript(['--max-items', '1e9']);
+  assert.equal(lax.status, 0);
+  assert.match(lax.stderr, /ignoring invalid --max-items "1e9"; using 5000/);
+
+  const trailing = runScript(['--max-items']);
+  assert.equal(trailing.status, 0);
+  assert.match(
+    trailing.stderr,
+    /--max-items requires a positive integer value; using 5000/,
+  );
+
+  const canonical = runScript(['--max-items', '150']);
+  assert.equal(canonical.status, 0);
+  assert.doesNotMatch(canonical.stderr, /--max-items/);
+});
+
+test('--json mode emits an error document on stdout when the audit fails', () => {
+  const run = runScript(['--json']);
+  assert.equal(run.status, 0);
+  // stdout carries the machine-readable failure, not an empty stream.
+  const doc = JSON.parse(run.stdout);
+  assert.equal(doc.incomplete, true);
+  assert.match(doc.error, /No "labels" object found/);
 });
 
 test('maintenance.yml wires the audit off the critical path with a step summary', () => {

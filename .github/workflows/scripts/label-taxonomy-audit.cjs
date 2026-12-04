@@ -21,7 +21,9 @@
  * stderr so `--json | jq` stays parseable. Always exits 0, even on
  * runtime failure (bad policy file, gh error, unwritable summary): the
  * failure is reported as an `::error::` annotation plus a failure summary
- * so the caller's step summary still renders. This is an observability
+ * so the caller's step summary still renders, and `--json` mode adds an
+ * `{error, incomplete}` document on stdout so machine consumers see the
+ * failure instead of an empty stream. This is an observability
  * tool, not a gate; only invalid usage (missing --repo) exits 1.
  */
 
@@ -54,11 +56,15 @@ function getArg(name) {
 }
 
 // `parseInt` alone is not validation: NaN makes every cap comparison false
-// (truncation silently disabled) and 0 scans nothing. Fall back to the
-// default instead so a bad flag cannot skew the audit.
+// (truncation silently disabled), 0 scans nothing, and lax parsing silently
+// accepts `150abc`/`5.9`/`1e9` as 150/5/1. Only a canonical positive-integer
+// string counts; anything else falls back to the default so a bad flag
+// cannot skew the audit.
 function resolveMaxItems(raw) {
   if (raw === null || raw === undefined) return DEFAULT_MAX_ITEMS;
-  const parsed = Number.parseInt(String(raw), 10);
+  const str = String(raw);
+  if (!/^\d+$/.test(str)) return DEFAULT_MAX_ITEMS;
+  const parsed = Number(str);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_ITEMS;
 }
 
@@ -282,7 +288,12 @@ function renderReport(
     },
     {
       key: 'unused',
-      title: `Unused policy labels (0 issues/PRs): ${result.unused.length}`,
+      // While the scan is incomplete the zero-usage count is unreliable;
+      // the body below explains why, so the title must not present the
+      // raw count as a real finding.
+      title: `Unused policy labels (0 issues/PRs): ${
+        incomplete ? 'not assessed (scan incomplete)' : result.unused.length
+      }`,
       entries: result.unused,
       render: (name) => `- \`${mdInline(name)}\``,
     },
@@ -293,7 +304,9 @@ function renderReport(
       render: (entry) => {
         const parts = [];
         if (entry.colorDrift)
-          parts.push(`color \`${entry.repoColor}\` ≠ \`${entry.policyColor}\``);
+          parts.push(
+            `color \`${mdInline(entry.repoColor)}\` ≠ \`${mdInline(entry.policyColor)}\``,
+          );
         if (entry.descriptionDrift)
           parts.push(
             `description "${mdInline(entry.repoDescription)}" ≠ "${mdInline(entry.policyDescription)}"`,
@@ -326,7 +339,14 @@ function renderReport(
 }
 
 function annotationText(text) {
-  return String(text).replace(/%/g, '%25').replace(/\r?\n/g, '%0A');
+  return (
+    String(text)
+      .replace(/%/g, '%25')
+      // A bare CR must be escaped on its own: pairing it with a following
+      // LF (`\r?\n`) leaves a lone `\r` able to split the command line.
+      .replace(/\r/g, '%0D')
+      .replace(/\n/g, '%0A')
+  );
 }
 
 // Workflow-command properties (title=…) must additionally escape their own
@@ -374,9 +394,18 @@ function main() {
   const jsonMode = process.argv.includes('--json');
   const maxItemsArg = getArg('--max-items');
   const maxItems = resolveMaxItems(maxItemsArg);
-  if (maxItemsArg !== null && maxItems !== Number.parseInt(maxItemsArg, 10)) {
+  // Re-parsing the raw value with `parseInt` here would be laxer than the
+  // resolution above, letting partially numeric values (`150abc`, `5.9`,
+  // `1e9`) or a trailing valueless flag change the cap without a warning.
+  // Warn on anything that is not the canonical positive integer in effect.
+  if (
+    process.argv.includes('--max-items') &&
+    String(maxItemsArg) !== String(maxItems)
+  ) {
     console.error(
-      `warning: ignoring invalid --max-items "${maxItemsArg}"; using ${maxItems}`,
+      maxItemsArg === null
+        ? `warning: --max-items requires a positive integer value; using ${maxItems}`
+        : `warning: ignoring invalid --max-items "${maxItemsArg}"; using ${maxItems}`,
     );
   }
 
@@ -398,7 +427,17 @@ function main() {
     });
     const result = auditTaxonomy({ policyLabels, repoLabels, usage });
 
-    const report = renderReport(result, { scanned, truncated, incomplete });
+    // One effective unused list, reused by every consumer (report,
+    // annotations, status count, JSON): after an incomplete scan the
+    // zero-usage findings are unreliable and must not resurface as real
+    // ones in the title, the drift total, or the JSON bucket.
+    const reported = incomplete ? { ...result, unused: [] } : result;
+
+    const report = renderReport(reported, {
+      scanned,
+      truncated,
+      incomplete,
+    });
 
     if (summaryFile) {
       fs.writeFileSync(summaryFile, report);
@@ -406,22 +445,26 @@ function main() {
       process.stdout.write(`${report}\n`);
     }
 
-    emitAnnotations(result, { incomplete });
+    emitAnnotations(reported, { incomplete });
 
     const totalDrift =
-      result.missingFromPolicy.length +
-      result.missingFromRepo.length +
-      result.unused.length +
-      result.drifted.length;
+      reported.missingFromPolicy.length +
+      reported.missingFromRepo.length +
+      reported.unused.length +
+      reported.drifted.length;
     console.error(
-      `Label-taxonomy audit: ${totalDrift === 0 ? 'clean' : `${totalDrift} finding(s)`} across ${result.policyCount} policy / ${result.repoCount} repo label(s), ${scanned} item(s) scanned${
+      `Label-taxonomy audit: ${totalDrift === 0 ? 'clean' : `${totalDrift} finding(s)`} across ${reported.policyCount} policy / ${reported.repoCount} repo label(s), ${scanned} item(s) scanned${
         truncated ? ' (truncated)' : ''
       }${incomplete ? ' (scan incomplete)' : ''}.`,
     );
 
     if (jsonMode) {
       console.log(
-        JSON.stringify({ ...result, scanned, truncated, incomplete }, null, 2),
+        JSON.stringify(
+          { ...reported, scanned, truncated, incomplete },
+          null,
+          2,
+        ),
       );
     }
   } catch (err) {
@@ -431,6 +474,13 @@ function main() {
         `audit failed: ${message}`,
       )}`,
     );
+    // `--json` consumers read stdout: without an error document they would
+    // see an empty stream with exit 0, which parses as a clean audit.
+    if (jsonMode) {
+      console.log(
+        JSON.stringify({ error: message, incomplete: true }, null, 2),
+      );
+    }
     if (summaryFile) {
       try {
         fs.writeFileSync(
