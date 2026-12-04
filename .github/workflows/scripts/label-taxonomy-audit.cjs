@@ -59,13 +59,16 @@ function getArg(name) {
 // (truncation silently disabled), 0 scans nothing, and lax parsing silently
 // accepts `150abc`/`5.9`/`1e9` as 150/5/1. Only a canonical positive-integer
 // string counts; anything else falls back to the default so a bad flag
-// cannot skew the audit.
-function resolveMaxItems(raw) {
-  if (raw === null || raw === undefined) return DEFAULT_MAX_ITEMS;
+// cannot skew the audit. Non-canonical but valid spellings (`0500`) are
+// accepted and resolve to their numeric value.
+function isCanonicalMaxItems(raw) {
+  if (raw === null || raw === undefined) return false;
   const str = String(raw);
-  if (!/^\d+$/.test(str)) return DEFAULT_MAX_ITEMS;
-  const parsed = Number(str);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_ITEMS;
+  return /^\d+$/.test(str) && Number(str) > 0;
+}
+
+function resolveMaxItems(raw) {
+  return isCanonicalMaxItems(raw) ? Number(String(raw)) : DEFAULT_MAX_ITEMS;
 }
 
 function ghExec(args) {
@@ -265,6 +268,11 @@ function renderReport(
   const flags =
     (truncated ? ' — truncated at `--max-items`' : '') +
     (incomplete ? ' — scan incomplete: usage counts may be understated' : '');
+  // Zero-usage findings are unreliable whenever the scan stopped early:
+  // incomplete means it stopped outside operator control, truncated means it
+  // stopped at the cap — labels applied only to items past the stop point
+  // would look unused. Suppress the bucket in both cases; the body explains.
+  const suppressUnused = Boolean(incomplete || truncated);
   const lines = [
     '## Label-taxonomy audit',
     '',
@@ -288,11 +296,13 @@ function renderReport(
     },
     {
       key: 'unused',
-      // While the scan is incomplete the zero-usage count is unreliable;
+      // While the scan stopped early the zero-usage count is unreliable;
       // the body below explains why, so the title must not present the
       // raw count as a real finding.
       title: `Unused policy labels (0 issues/PRs): ${
-        incomplete ? 'not assessed (scan incomplete)' : result.unused.length
+        suppressUnused
+          ? `not assessed (scan ${incomplete ? 'incomplete' : 'truncated'})`
+          : result.unused.length
       }`,
       entries: result.unused,
       render: (name) => `- \`${mdInline(name)}\``,
@@ -319,9 +329,11 @@ function renderReport(
   for (const bucket of buckets) {
     lines.push(`### ${bucket.title}`);
     lines.push('');
-    if (bucket.key === 'unused' && incomplete) {
+    if (bucket.key === 'unused' && suppressUnused) {
       lines.push(
-        'Scan incomplete — usage counts are understated, so zero-usage labels are not reported.',
+        incomplete
+          ? 'Scan incomplete — usage counts are understated, so zero-usage labels are not reported.'
+          : 'Scan truncated at `--max-items` — labels used only on items past the cap would appear unused, so zero-usage labels are not reported.',
       );
     } else if (bucket.entries.length === 0) {
       lines.push('None. Taxonomy matches policy for this bucket.');
@@ -357,12 +369,17 @@ function annotationTitle(text) {
 
 // stderr on purpose: stdout must stay parseable in `--json` mode, and
 // Actions reads workflow commands from both streams.
-function emitAnnotations(result, { incomplete = false } = {}) {
+function emitAnnotations(
+  result,
+  { incomplete = false, truncated = false } = {},
+) {
   const signals = [
     ['missingFromPolicy', result.missingFromPolicy.map((e) => e.name)],
     ['missingFromRepo', result.missingFromRepo],
-    // Zero-usage findings are unreliable while the scan is incomplete.
-    ['unused', incomplete ? [] : result.unused],
+    // Zero-usage findings are unreliable while the scan is incomplete or
+    // truncated at the cap: labels used only past the stop point would
+    // look unused.
+    ['unused', incomplete || truncated ? [] : result.unused],
     ['drifted', result.drifted.map((e) => e.name)],
   ];
   for (const [bucket, names] of signals) {
@@ -382,6 +399,13 @@ function emitAnnotations(result, { incomplete = false } = {}) {
       )}`,
     );
   }
+  if (truncated) {
+    console.error(
+      `::warning title=${annotationTitle('Label taxonomy')}::${annotationText(
+        'scan truncated at `--max-items`: labels used only past the cap would look unused; unused bucket suppressed',
+      )}`,
+    );
+  }
 }
 
 // ── Main ─────────────────────────────────────────────────────
@@ -394,13 +418,13 @@ function main() {
   const jsonMode = process.argv.includes('--json');
   const maxItemsArg = getArg('--max-items');
   const maxItems = resolveMaxItems(maxItemsArg);
-  // Re-parsing the raw value with `parseInt` here would be laxer than the
-  // resolution above, letting partially numeric values (`150abc`, `5.9`,
-  // `1e9`) or a trailing valueless flag change the cap without a warning.
-  // Warn on anything that is not the canonical positive integer in effect.
+  // Warn only when the value is truly rejected (fell back to the default):
+  // a non-canonical but valid spelling such as "0500" resolves to 500 and
+  // is applied, so warning there would claim a fallback that never
+  // happened.
   if (
     process.argv.includes('--max-items') &&
-    String(maxItemsArg) !== String(maxItems)
+    !isCanonicalMaxItems(maxItemsArg)
   ) {
     console.error(
       maxItemsArg === null
@@ -428,10 +452,12 @@ function main() {
     const result = auditTaxonomy({ policyLabels, repoLabels, usage });
 
     // One effective unused list, reused by every consumer (report,
-    // annotations, status count, JSON): after an incomplete scan the
-    // zero-usage findings are unreliable and must not resurface as real
+    // annotations, status count, JSON): after an incomplete or truncated
+    // scan the zero-usage findings are unreliable — labels used only past
+    // the stop point would look unused — and must not resurface as real
     // ones in the title, the drift total, or the JSON bucket.
-    const reported = incomplete ? { ...result, unused: [] } : result;
+    const reported =
+      incomplete || truncated ? { ...result, unused: [] } : result;
 
     const report = renderReport(reported, {
       scanned,
@@ -445,7 +471,7 @@ function main() {
       process.stdout.write(`${report}\n`);
     }
 
-    emitAnnotations(reported, { incomplete });
+    emitAnnotations(reported, { incomplete, truncated });
 
     const totalDrift =
       reported.missingFromPolicy.length +

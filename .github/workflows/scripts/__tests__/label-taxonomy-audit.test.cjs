@@ -172,6 +172,10 @@ test('resolveMaxItems accepts positive integers and falls back to the default ot
   assert.equal(resolveMaxItems('5.9'), 5000);
   assert.equal(resolveMaxItems('1e9'), 5000);
   assert.equal(resolveMaxItems(''), 5000);
+  // Non-canonical but valid spellings are accepted and applied as their
+  // numeric value — no warning, no fallback.
+  assert.equal(resolveMaxItems('0500'), 500);
+  assert.equal(resolveMaxItems('05000'), 5000);
 });
 
 test('auditTaxonomy returns empty buckets on a clean taxonomy', () => {
@@ -318,6 +322,27 @@ test('renderReport suppresses the unused bucket when the scan is incomplete', ()
   assert.doesNotMatch(report, /- `idle`/);
 });
 
+test('renderReport suppresses the unused bucket when the scan is truncated', () => {
+  const result = {
+    policyCount: 1,
+    repoCount: 1,
+    missingFromPolicy: [],
+    missingFromRepo: [],
+    unused: ['idle'],
+    drifted: [],
+  };
+  const report = renderReport(result, { scanned: 42, truncated: true });
+  assert.match(report, /truncated at `--max-items`/);
+  // The title must not present the unreliable count as a real finding:
+  // labels used only past the cap would look unused.
+  assert.match(
+    report,
+    /Unused policy labels \(0 issues\/PRs\): not assessed \(scan truncated\)/,
+  );
+  assert.match(report, /labels used only on items past the cap/);
+  assert.doesNotMatch(report, /- `idle`/);
+});
+
 test('renderReport marks truncated scans and renders clean buckets', () => {
   const result = {
     policyCount: 0,
@@ -390,6 +415,32 @@ test('emitAnnotations escapes names, warns about the scan, and skips unused whil
   assert.match(lines[1], /scan incomplete: usage counts may be understated/);
 });
 
+test('emitAnnotations suppresses the unused bucket while truncated', () => {
+  const original = console.error;
+  const lines = [];
+  console.error = (line) => lines.push(String(line));
+  try {
+    emitAnnotations(
+      {
+        missingFromPolicy: [],
+        missingFromRepo: [],
+        unused: ['idle'],
+        drifted: [],
+      },
+      { truncated: true },
+    );
+  } finally {
+    console.error = original;
+  }
+  // The suppressed unused bucket emits nothing; the truncated-scan warning
+  // is the only annotation.
+  assert.equal(lines.length, 1);
+  assert.match(
+    lines[0],
+    /scan truncated at `--max-items`: labels used only past the cap would look unused; unused bucket suppressed/,
+  );
+});
+
 test('emitAnnotations escapes bare carriage returns in label names', () => {
   const original = console.error;
   const lines = [];
@@ -436,6 +487,11 @@ test('invalid --max-items values warn instead of silently changing the cap', () 
   const canonical = runScript(['--max-items', '150']);
   assert.equal(canonical.status, 0);
   assert.doesNotMatch(canonical.stderr, /--max-items/);
+
+  // Accepted non-canonical spellings apply without claiming a fallback.
+  const applied = runScript(['--max-items', '0500']);
+  assert.equal(applied.status, 0);
+  assert.doesNotMatch(applied.stderr, /--max-items/);
 });
 
 test('--json mode emits an error document on stdout when the audit fails', () => {
