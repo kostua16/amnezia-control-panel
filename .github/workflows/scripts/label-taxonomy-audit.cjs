@@ -16,9 +16,13 @@
  *   node label-taxonomy-audit.cjs --repo owner/repo \
  *       [--policy-file path] [--summary-file path] [--max-items n] [--json]
  *
- * `--summary-file` writes the Markdown report to a file so stdout carries
- * only `::warning` annotations and a one-line status. Always exits 0 —
- * this is an observability tool, not a gate.
+ * Output split: stdout carries the Markdown report (or the `--json`
+ * document) only — `::warning` annotations and the status line go to
+ * stderr so `--json | jq` stays parseable. Always exits 0, even on
+ * runtime failure (bad policy file, gh error, unwritable summary): the
+ * failure is reported as an `::error::` annotation plus a failure summary
+ * so the caller's step summary still renders. This is an observability
+ * tool, not a gate; only invalid usage (missing --repo) exits 1.
  */
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -35,6 +39,7 @@ const {
 
 const ISSUES_PAGE_SIZE = 100;
 const DEFAULT_MAX_ITEMS = 5000;
+const DEFAULT_MAX_PAGES = 100;
 // gh api page payloads of `repos/{repo}/issues` routinely exceed
 // execFileSync's 1MB default maxBuffer; a silently truncated payload fails
 // the JSON parse and skews usage counts, so buffer generously.
@@ -46,6 +51,15 @@ const REPORT_BUCKET_CAP = 30;
 function getArg(name) {
   const idx = process.argv.indexOf(name);
   return idx === -1 ? null : (process.argv[idx + 1] ?? null);
+}
+
+// `parseInt` alone is not validation: NaN makes every cap comparison false
+// (truncation silently disabled) and 0 scans nothing. Fall back to the
+// default instead so a bad flag cannot skew the audit.
+function resolveMaxItems(raw) {
+  if (raw === null || raw === undefined) return DEFAULT_MAX_ITEMS;
+  const parsed = Number.parseInt(String(raw), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_ITEMS;
 }
 
 function ghExec(args) {
@@ -88,15 +102,25 @@ function listRepoLabels(run = ghExec) {
 // Usage counts cover every issue and PR (the REST issues endpoint returns
 // both). `state=all` is explicit because the endpoint defaults to `state=open`,
 // which would silently scan only a fraction of the items.
+//
+// Two distinct stop flags: `truncated` means the scan stopped at the
+// operator-chosen `--max-items` cap; `incomplete` means it stopped for a
+// reason outside operator control (page fetch/parse failure or the
+// page-loop bound), so zero-usage findings cannot be trusted.
 function collectLabelUsage(
   repo,
-  { run = ghExec, maxItems = DEFAULT_MAX_ITEMS } = {},
+  {
+    run = ghExec,
+    maxItems = DEFAULT_MAX_ITEMS,
+    maxPages = DEFAULT_MAX_PAGES,
+  } = {},
 ) {
   const usage = new Map();
   let scanned = 0;
   let truncated = false;
+  let incomplete = false;
 
-  for (let page = 1; page <= 100; page += 1) {
+  for (let page = 1; page <= maxPages; page += 1) {
     if (scanned >= maxItems) {
       truncated = true;
       break;
@@ -108,10 +132,15 @@ function collectLabelUsage(
         `repos/${repo}/issues?state=all&per_page=${ISSUES_PAGE_SIZE}&page=${page}`,
       ]);
       items = JSON.parse(String(stdout ?? ''));
-    } catch {
+    } catch (err) {
       // A failed page read leaves usage counts understated rather than
-      // crashing the audit; mark truncated so the report says so.
-      truncated = true;
+      // crashing the audit; log it and flag the scan as incomplete — not
+      // truncated, which is reserved for the --max-items cap.
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(
+        `label-taxonomy-audit: usage page ${page} fetch failed: ${message}`,
+      );
+      incomplete = true;
       break;
     }
     if (!Array.isArray(items) || items.length === 0) break;
@@ -128,9 +157,15 @@ function collectLabelUsage(
       }
     }
     if (items.length < ISSUES_PAGE_SIZE) break;
+    if (page === maxPages && !truncated) {
+      // A full final page is no evidence the listing ended; items may
+      // exist past the loop bound, which would undercount usage while
+      // the audit claims a complete scan.
+      incomplete = true;
+    }
   }
 
-  return { usage, scanned, truncated };
+  return { usage, scanned, truncated, incomplete };
 }
 
 // ── Core analysis ────────────────────────────────────────────
@@ -210,34 +245,49 @@ function clipList(items, cap) {
   return { shown: items.slice(0, cap), overflow: items.length - cap };
 }
 
+// Label names and descriptions are repo-controlled; backticks or line
+// breaks in them must not break out of the Markdown code spans written to
+// the step summary.
+function mdInline(text) {
+  return String(text).replace(/[`\r\n]/g, ' ');
+}
+
 function renderReport(
   result,
-  { scanned, truncated, bucketCap = REPORT_BUCKET_CAP } = {},
+  { scanned, truncated, incomplete, bucketCap = REPORT_BUCKET_CAP } = {},
 ) {
+  const flags =
+    (truncated ? ' — truncated at `--max-items`' : '') +
+    (incomplete ? ' — scan incomplete: usage counts may be understated' : '');
   const lines = [
     '## Label-taxonomy audit',
     '',
-    `Policy labels: **${result.policyCount}** · Repo labels: **${result.repoCount}** · Usage scanned across **${scanned}** issue(s)/PR(s)${truncated ? ' — truncated at `--max-items`' : ''}`,
+    `Policy labels: **${result.policyCount}** · Repo labels: **${result.repoCount}** · Usage scanned across **${scanned}** issue(s)/PR(s)${flags}`,
     '',
   ];
 
   const buckets = [
     {
+      key: 'orphans',
       title: `Missing from policy (orphans): ${result.missingFromPolicy.length}`,
       entries: result.missingFromPolicy,
-      render: (entry) => `- \`${entry.name}\` — ${entry.usage} use(s)`,
+      render: (entry) =>
+        `- \`${mdInline(entry.name)}\` — ${entry.usage} use(s)`,
     },
     {
+      key: 'missingFromRepo',
       title: `Missing from repo: ${result.missingFromRepo.length}`,
       entries: result.missingFromRepo,
-      render: (name) => `- \`${name}\``,
+      render: (name) => `- \`${mdInline(name)}\``,
     },
     {
+      key: 'unused',
       title: `Unused policy labels (0 issues/PRs): ${result.unused.length}`,
       entries: result.unused,
-      render: (name) => `- \`${name}\``,
+      render: (name) => `- \`${mdInline(name)}\``,
     },
     {
+      key: 'drifted',
       title: `Metadata drift vs policy: ${result.drifted.length}`,
       entries: result.drifted,
       render: (entry) => {
@@ -246,9 +296,9 @@ function renderReport(
           parts.push(`color \`${entry.repoColor}\` ≠ \`${entry.policyColor}\``);
         if (entry.descriptionDrift)
           parts.push(
-            `description "${entry.repoDescription}" ≠ "${entry.policyDescription}"`,
+            `description "${mdInline(entry.repoDescription)}" ≠ "${mdInline(entry.policyDescription)}"`,
           );
-        return `- \`${entry.name}\` — ${parts.join(' · ')}`;
+        return `- \`${mdInline(entry.name)}\` — ${parts.join(' · ')}`;
       },
     },
   ];
@@ -256,15 +306,17 @@ function renderReport(
   for (const bucket of buckets) {
     lines.push(`### ${bucket.title}`);
     lines.push('');
-    if (bucket.entries.length === 0) {
+    if (bucket.key === 'unused' && incomplete) {
+      lines.push(
+        'Scan incomplete — usage counts are understated, so zero-usage labels are not reported.',
+      );
+    } else if (bucket.entries.length === 0) {
       lines.push('None. Taxonomy matches policy for this bucket.');
     } else {
       const { shown, overflow } = clipList(bucket.entries, bucketCap);
       for (const entry of shown) lines.push(bucket.render(entry));
       if (overflow > 0) {
-        lines.push(
-          `- … and ${overflow} more (see \`--json\` output for the full list)`,
-        );
+        lines.push(`- … and ${overflow} more (not shown in this summary)`);
       }
     }
     lines.push('');
@@ -277,19 +329,37 @@ function annotationText(text) {
   return String(text).replace(/%/g, '%25').replace(/\r?\n/g, '%0A');
 }
 
-function emitAnnotations(result) {
+// Workflow-command properties (title=…) must additionally escape their own
+// delimiters, which the message body tolerates verbatim.
+function annotationTitle(text) {
+  return annotationText(text).replace(/,/g, '%2C').replace(/:/g, '%3A');
+}
+
+// stderr on purpose: stdout must stay parseable in `--json` mode, and
+// Actions reads workflow commands from both streams.
+function emitAnnotations(result, { incomplete = false } = {}) {
   const signals = [
     ['missingFromPolicy', result.missingFromPolicy.map((e) => e.name)],
     ['missingFromRepo', result.missingFromRepo],
-    ['unused', result.unused],
+    // Zero-usage findings are unreliable while the scan is incomplete.
+    ['unused', incomplete ? [] : result.unused],
     ['drifted', result.drifted.map((e) => e.name)],
   ];
   for (const [bucket, names] of signals) {
     if (names.length === 0) continue;
     const preview = names.slice(0, 10).join(', ');
     const more = names.length > 10 ? ` (+${names.length - 10} more)` : '';
-    console.log(
-      `::warning title=Label taxonomy::${bucket} has ${names.length} entr${names.length === 1 ? 'y' : 'ies'}: ${preview}${more}`,
+    console.error(
+      `::warning title=${annotationTitle('Label taxonomy')}::${annotationText(
+        `${bucket} has ${names.length} entr${names.length === 1 ? 'y' : 'ies'}: ${preview}${more}`,
+      )}`,
+    );
+  }
+  if (incomplete) {
+    console.error(
+      `::warning title=${annotationTitle('Label taxonomy')}::${annotationText(
+        'scan incomplete: usage counts may be understated; unused bucket suppressed',
+      )}`,
     );
   }
 }
@@ -302,10 +372,13 @@ function main() {
     getArg('--policy-file') || path.join(__dirname, '..', 'policy.json');
   const summaryFile = getArg('--summary-file') || '';
   const jsonMode = process.argv.includes('--json');
-  const maxItems = parseInt(
-    getArg('--max-items') ?? String(DEFAULT_MAX_ITEMS),
-    10,
-  );
+  const maxItemsArg = getArg('--max-items');
+  const maxItems = resolveMaxItems(maxItemsArg);
+  if (maxItemsArg !== null && maxItems !== Number.parseInt(maxItemsArg, 10)) {
+    console.error(
+      `warning: ignoring invalid --max-items "${maxItemsArg}"; using ${maxItems}`,
+    );
+  }
 
   if (!repo) {
     console.error(
@@ -314,32 +387,61 @@ function main() {
     process.exit(1);
   }
 
-  const policyLabels = loadPolicyLabels(policyFile);
-  const repoLabels = listRepoLabels();
-  const { usage, scanned, truncated } = collectLabelUsage(repo, { maxItems });
-  const result = auditTaxonomy({ policyLabels, repoLabels, usage });
+  // Observability tool, not a gate: keep the documented exit-0 behavior on
+  // runtime failure so the caller's `cat "$summary_file"` still runs under
+  // `bash -e`; the error annotation plus failure summary keep it visible.
+  try {
+    const policyLabels = loadPolicyLabels(policyFile);
+    const repoLabels = listRepoLabels();
+    const { usage, scanned, truncated, incomplete } = collectLabelUsage(repo, {
+      maxItems,
+    });
+    const result = auditTaxonomy({ policyLabels, repoLabels, usage });
 
-  const report = renderReport(result, { scanned, truncated });
+    const report = renderReport(result, { scanned, truncated, incomplete });
 
-  if (summaryFile) {
-    fs.writeFileSync(summaryFile, report);
-  } else if (!jsonMode) {
-    process.stdout.write(`${report}\n`);
-  }
+    if (summaryFile) {
+      fs.writeFileSync(summaryFile, report);
+    } else if (!jsonMode) {
+      process.stdout.write(`${report}\n`);
+    }
 
-  emitAnnotations(result);
+    emitAnnotations(result, { incomplete });
 
-  const totalDrift =
-    result.missingFromPolicy.length +
-    result.missingFromRepo.length +
-    result.unused.length +
-    result.drifted.length;
-  console.log(
-    `Label-taxonomy audit: ${totalDrift === 0 ? 'clean' : `${totalDrift} finding(s)`} across ${result.policyCount} policy / ${result.repoCount} repo label(s), ${scanned} item(s) scanned${truncated ? ' (truncated)' : ''}.`,
-  );
+    const totalDrift =
+      result.missingFromPolicy.length +
+      result.missingFromRepo.length +
+      result.unused.length +
+      result.drifted.length;
+    console.error(
+      `Label-taxonomy audit: ${totalDrift === 0 ? 'clean' : `${totalDrift} finding(s)`} across ${result.policyCount} policy / ${result.repoCount} repo label(s), ${scanned} item(s) scanned${
+        truncated ? ' (truncated)' : ''
+      }${incomplete ? ' (scan incomplete)' : ''}.`,
+    );
 
-  if (jsonMode) {
-    console.log(JSON.stringify({ ...result, scanned, truncated }, null, 2));
+    if (jsonMode) {
+      console.log(
+        JSON.stringify({ ...result, scanned, truncated, incomplete }, null, 2),
+      );
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(
+      `::error title=${annotationTitle('Label taxonomy')}::${annotationText(
+        `audit failed: ${message}`,
+      )}`,
+    );
+    if (summaryFile) {
+      try {
+        fs.writeFileSync(
+          summaryFile,
+          `## Label-taxonomy audit\n\nAudit failed: ${mdInline(message)}\n`,
+        );
+      } catch {
+        // The summary location itself is broken; the annotation above is
+        // the remaining signal.
+      }
+    }
   }
 }
 
@@ -354,4 +456,5 @@ module.exports = {
   listRepoLabels,
   loadPolicyLabels,
   renderReport,
+  resolveMaxItems,
 };

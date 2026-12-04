@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
-// Label-taxonomy audit unit + wiring tests. See docs/workflow-e2e-scenarios.md.
+// Label-taxonomy audit unit + wiring tests. See docs/workflow-e2e-scenarios.md
+// (MNT-E05).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -13,6 +14,7 @@ const {
   listRepoLabels,
   loadPolicyLabels,
   renderReport,
+  resolveMaxItems,
 } = require('../label-taxonomy-audit.cjs');
 
 function tempPolicyFile(labels) {
@@ -113,12 +115,55 @@ test('collectLabelUsage truncates at max-items and marks the result truncated', 
     Array.from({ length: 100 }, (_, i) => ({ labels: [{ name: `l${i}` }] })),
   );
   const gh = fakeGh([page, page]);
-  const { scanned, truncated } = collectLabelUsage('o/r', {
+  const { scanned, truncated, incomplete } = collectLabelUsage('o/r', {
     run: gh.run,
     maxItems: 150,
   });
   assert.equal(scanned, 150);
   assert.equal(truncated, true);
+  assert.equal(incomplete, false);
+});
+
+test('collectLabelUsage marks a failed page fetch incomplete, not truncated', () => {
+  const page = JSON.stringify(
+    Array.from({ length: 100 }, (_, i) => ({ labels: [{ name: `p${i}` }] })),
+  );
+  const gh = fakeGh([page, new Error('gh api boom')]);
+  const original = console.error;
+  const errors = [];
+  console.error = (msg) => errors.push(String(msg));
+  let result;
+  try {
+    result = collectLabelUsage('o/r', { run: gh.run });
+  } finally {
+    console.error = original;
+  }
+  assert.equal(result.scanned, 100);
+  assert.equal(result.truncated, false);
+  assert.equal(result.incomplete, true);
+  assert.match(errors[0], /usage page 2 fetch failed: gh api boom/);
+});
+
+test('collectLabelUsage marks the scan incomplete at the page-loop bound', () => {
+  const page = JSON.stringify(
+    Array.from({ length: 100 }, (_, i) => ({ labels: [{ name: `l${i}` }] })),
+  );
+  const gh = fakeGh([page, page]);
+  const { scanned, truncated, incomplete } = collectLabelUsage('o/r', {
+    run: gh.run,
+    maxPages: 2,
+  });
+  assert.equal(scanned, 200);
+  assert.equal(truncated, false);
+  assert.equal(incomplete, true);
+});
+
+test('resolveMaxItems accepts positive integers and falls back to the default otherwise', () => {
+  assert.equal(resolveMaxItems(null), 5000);
+  assert.equal(resolveMaxItems('150'), 150);
+  assert.equal(resolveMaxItems('abc'), 5000);
+  assert.equal(resolveMaxItems('0'), 5000);
+  assert.equal(resolveMaxItems('-5'), 5000);
 });
 
 test('auditTaxonomy returns empty buckets on a clean taxonomy', () => {
@@ -237,8 +282,27 @@ test('renderReport caps long buckets and notes the overflow', () => {
   });
   assert.match(report, /Missing from repo: 12/);
   assert.match(report, /and 2 more/);
+  assert.doesNotMatch(report, /--json/);
   assert.doesNotMatch(report, /label-11\n- /);
   assert.match(report, /Usage scanned across \*\*5\*\* issue/);
+});
+
+test('renderReport suppresses the unused bucket when the scan is incomplete', () => {
+  const result = {
+    policyCount: 1,
+    repoCount: 1,
+    missingFromPolicy: [],
+    missingFromRepo: [],
+    unused: ['idle'],
+    drifted: [],
+  };
+  const report = renderReport(result, { scanned: 10, incomplete: true });
+  assert.match(report, /scan incomplete: usage counts may be understated/);
+  assert.match(
+    report,
+    /Scan incomplete — usage counts are understated, so zero-usage labels are not reported\./,
+  );
+  assert.doesNotMatch(report, /- `idle`/);
 });
 
 test('renderReport marks truncated scans and renders clean buckets', () => {
@@ -262,9 +326,9 @@ test('emitAnnotations warns once per non-empty bucket and never for clean state'
     unused: [],
     drifted: [],
   };
-  const original = console.log;
+  const original = console.error;
   const lines = [];
-  console.log = (line) => lines.push(String(line));
+  console.error = (line) => lines.push(String(line));
   try {
     emitAnnotations(clean);
     assert.equal(lines.length, 0);
@@ -274,7 +338,7 @@ test('emitAnnotations warns once per non-empty bucket and never for clean state'
       missingFromRepo: ['gone'],
     });
   } finally {
-    console.log = original;
+    console.error = original;
   }
   assert.equal(lines.length, 2);
   assert.match(
@@ -285,6 +349,32 @@ test('emitAnnotations warns once per non-empty bucket and never for clean state'
     lines[1],
     /::warning title=Label taxonomy::unused has 2 entries/,
   );
+});
+
+test('emitAnnotations escapes names, warns about the scan, and skips unused while incomplete', () => {
+  const original = console.error;
+  const lines = [];
+  console.error = (line) => lines.push(String(line));
+  try {
+    emitAnnotations(
+      {
+        missingFromPolicy: [],
+        missingFromRepo: ['a%0Ab'],
+        unused: ['idle'],
+        drifted: [],
+      },
+      { incomplete: true },
+    );
+  } finally {
+    console.error = original;
+  }
+  // One bucket warning plus the scan-incomplete warning; the suppressed
+  // unused bucket emits nothing, and the %0A in the name cannot forge a
+  // newline because % is escaped first.
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /missingFromRepo has 1 entry: a%250Ab/);
+  assert.doesNotMatch(lines[0], /a%0Ab/);
+  assert.match(lines[1], /scan incomplete: usage counts may be understated/);
 });
 
 test('maintenance.yml wires the audit off the critical path with a step summary', () => {
