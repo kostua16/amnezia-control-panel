@@ -1,0 +1,124 @@
+name: Monitor Hung Runners
+
+on:
+  schedule:
+    - cron: '11,41 * * * *' # Twice hourly at :11 and :41 UTC
+  workflow_dispatch:
+    inputs:
+      queue_threshold_seconds:
+        description: 'Queued age (s) beyond which a run is flagged hung'
+        required: false
+        type: string
+        default: '900'
+      progress_p95_multiplier:
+        description: 'In-progress age multiplier over per-workflow p95 duration'
+        required: false
+        type: string
+        default: '2'
+      progress_min_seconds:
+        description: 'Minimum in-progress age (s) before p95 comparison applies'
+        required: false
+        type: string
+        default: '600'
+      cancel_hung_runs:
+        description: 'Request cancellation of detected hung runs (manual override)'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24.x'
+
+jobs:
+  fleet-gate:
+    name: Fleet back-pressure gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The gate only reads (gh pr list); do not hand it the workflow's write scopes.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.fleet_check.outputs.skip }}
+    steps:
+      # Pin to main like the detection job below so a non-default
+      # workflow_dispatch ref cannot run branch-local gate code.
+      - name: Checkout main for fleet gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: ./.github/actions/fleet-back-pressure
+        id: fleet_check
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          ref: main
+
+  detect-hung-runners:
+    needs: [fleet-gate]
+    if: needs.fleet-gate.outputs.skip != 'true'
+    name: Detect hung runners (MON-E07)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      # Detection reads the live fleet, not branch-local state, so it always
+      # runs from main — a workflow_dispatch from a feature branch must not
+      # judge fleet health with unpromulgated thresholds or script changes.
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          token: ${{ secrets.GH_PAT }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-environment
+        with:
+          github-token: ${{ secrets.GH_PAT }}
+          node-version: ${{ env.NODE_VERSION }}
+
+      # MON-E07: deterministic hung-runner detection. Cancellation stays a
+      # manual workflow_dispatch override — scheduled runs alert only, so a
+      # misjudged threshold can never kill legitimately long runs unattended.
+      # A failure of this workflow itself is picked up by the hourly GitHub
+      # runs monitor, which surveys every failed run in its window.
+      - name: Detect hung runners
+        id: hung
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          result_file="$RUNNER_TEMP/hung-runner-results.json"
+          cancel_flag=""
+          if [ "${{ github.event.inputs.cancel_hung_runs || 'false' }}" = "true" ]; then
+            cancel_flag="--cancel"
+          fi
+          set +e
+          node .github/workflows/scripts/detect-hung-runners.cjs \
+            --repo "${{ github.repository }}" \
+            --exclude-run-id "${{ github.run_id }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --queue-threshold-seconds "${{ github.event.inputs.queue_threshold_seconds || '900' }}" \
+            --progress-p95-multiplier "${{ github.event.inputs.progress_p95_multiplier || '2' }}" \
+            --progress-min-seconds "${{ github.event.inputs.progress_min_seconds || '600' }}" \
+            $cancel_flag \
+            --github-output "$GITHUB_OUTPUT" > "$result_file"
+          detect_status=$?
+          set -e
+          cat "$result_file"
+          {
+            echo "### Hung-runner detection (MON-E07)"
+            echo
+            echo '```json'
+            cat "$result_file"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$detect_status"
