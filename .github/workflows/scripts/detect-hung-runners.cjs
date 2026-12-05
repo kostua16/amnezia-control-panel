@@ -34,7 +34,8 @@
 // Exit codes: 0 when detection ran and its findings were delivered (no
 // findings, findings, or a degraded baseline-only failure are all
 // successful scans), 1 when an active listing failed, the alert could
-// not be filed, or a requested cancellation failed.
+// not be filed, a requested cancellation failed, or the recovery close
+// of a previously open incident failed.
 
 const { execFileSync } = require('node:child_process');
 const { appendFileSync } = require('node:fs');
@@ -408,7 +409,10 @@ function buildAlertBody(detection, runUrl) {
 }
 
 // Dedup lookup for the single open alert issue: a fleet-wide hang
-// surfaces as one incident, not one issue per run.
+// surfaces as one incident, not one issue per run. The search keys on
+// this monitor's exact title — a generic "Hung runners" phrase would
+// also match operator-filed issues, and neither the dedup comment nor
+// the recovery close may mutate an issue the monitor did not create.
 function findOpenAlertIssue(repo, ghRunner = runGh) {
   const search = ghRunner([
     'issue',
@@ -418,7 +422,7 @@ function findOpenAlertIssue(repo, ghRunner = runGh) {
     '--state',
     'open',
     '--search',
-    'in:title "Hung runners"',
+    `in:title "${ALERT_TITLE}"`,
     '--json',
     'number,url',
     '--limit',
@@ -680,12 +684,25 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
       );
     }
   } else {
-    detection.recovery = closeRecoveredAlert({
-      repo,
-      detection,
-      dryRun,
-      ghRunner,
-    });
+    // "No findings" is only trustworthy when the scan judged every
+    // active run: after a failed baseline listing every in-progress run
+    // is unjudged (withoutBaseline), and rows with unparsable timestamps
+    // were never classified — closing the incident on such a scan would
+    // retire a hang that is still live.
+    const scanJudgedEverything =
+      baselineFetch.errors.length === 0 &&
+      withoutBaseline === 0 &&
+      skippedMalformed === 0;
+    if (scanJudgedEverything) {
+      detection.recovery = closeRecoveredAlert({
+        repo,
+        detection,
+        dryRun,
+        ghRunner,
+      });
+    } else {
+      detection.recovery = { action: 'skipped' };
+    }
     if (
       detection.recovery.action === 'error' ||
       detection.recovery.action === 'search-failed'
@@ -698,12 +715,19 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
   }
 
   // The monitor's own delivery failures must fail the run: a green exit
-  // with no alert filed hides the very incident it was meant to report.
+  // with no alert filed — or with a recovered incident left open —
+  // hides the very state it was meant to report.
   if (detection.alert.action === 'error') {
     return { error: 'alert-failed', summary: detection };
   }
   if (detection.cancelled.some((entry) => entry.action === 'failed')) {
     return { error: 'cancel-failed', summary: detection };
+  }
+  if (
+    detection.recovery.action === 'error' ||
+    detection.recovery.action === 'search-failed'
+  ) {
+    return { error: 'recovery-failed', summary: detection };
   }
 
   return { error: null, summary: detection };

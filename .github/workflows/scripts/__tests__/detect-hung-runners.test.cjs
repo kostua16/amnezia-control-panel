@@ -14,6 +14,7 @@ const {
   computeBaselines,
   classifyHungRuns,
   buildAlertBody,
+  findOpenAlertIssue,
   fileHungRunnerAlert,
   cancelHungRun,
   detectHungRunners,
@@ -416,6 +417,15 @@ test('runs with unparsable timestamps are counted as skipped, not dropped', () =
 
 // ── alert filing ──────────────────────────────────────────────────────
 
+test('findOpenAlertIssue matches only the monitor-authored alert title', () => {
+  const gh = makeGh([{ ok: true, stdout: '[]' }]);
+  findOpenAlertIssue('o/r', gh);
+  const searchArg = gh.calls[0][gh.calls[0].indexOf('--search') + 1];
+  // A generic "Hung runners" phrase would let the dedup comment and the
+  // recovery close mutate operator-filed issues that happen to match.
+  assert.equal(searchArg, `in:title "${ALERT_TITLE}"`);
+});
+
 function detectionFixture() {
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -680,7 +690,7 @@ test('detectHungRunners closes the open incident on a healthy scan', () => {
   );
 });
 
-test('a failed recovery close is recorded as a scoped error, not silence', () => {
+test('a failed recovery close fails the run instead of passing silently', () => {
   const gh = makeGh([
     ...fullScanReplies(),
     {
@@ -692,9 +702,51 @@ test('a failed recovery close is recorded as a scoped error, not silence', () =>
     { ok: false, error: 'gh: HTTP 403' },
   ]);
   const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
-  assert.equal(result.error, null);
+  assert.equal(result.error, 'recovery-failed');
   assert.equal(result.summary.recovery.action, 'error');
   assert.ok(result.summary.errors.some((e) => e.scope === 'alert-recovery'));
+});
+
+test('recovery is skipped when the baseline listing failed', () => {
+  const gh = makeGh([
+    { ok: true, stdout: runListStdout([]) },
+    {
+      ok: true,
+      stdout: runListStdout([
+        ghRun({
+          databaseId: 5001,
+          status: 'in_progress',
+          startedAt: new Date(NOW - 3600_000).toISOString(),
+        }),
+      ]),
+    },
+    { ok: false, error: 'gh: HTTP 500' },
+  ]);
+  const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
+  // hung=0 only because the failed baseline left the in-progress run
+  // unjudged — closing the incident here would retire a live hang.
+  assert.equal(result.error, null);
+  assert.equal(result.summary.recovery.action, 'skipped');
+  assert.equal(gh.calls.length, 3);
+});
+
+test('recovery is skipped while in-progress runs lack a trusted baseline', () => {
+  const unbaselined = ghRun({
+    databaseId: 5002,
+    workflowName: 'New',
+    status: 'in_progress',
+    startedAt: new Date(NOW - 300_000).toISOString(),
+  });
+  const gh = makeGh([
+    { ok: true, stdout: runListStdout([]) },
+    { ok: true, stdout: runListStdout([unbaselined]) },
+    { ok: true, stdout: runListStdout(completedBaselineRuns(5)) },
+  ]);
+  const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
+  assert.equal(result.error, null);
+  assert.equal(result.summary.withoutBaseline, 1);
+  assert.equal(result.summary.recovery.action, 'skipped');
+  assert.equal(gh.calls.length, 3);
 });
 
 test('detectHungRunners fails visibly when any active listing fails', () => {
