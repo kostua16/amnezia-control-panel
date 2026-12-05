@@ -12,9 +12,16 @@
 //     the run wedged mid-execution well beyond its historical envelope.
 //
 // Findings are alerted through one deduplicated open issue so a fleet
-// of hung runs surfaces as a single reliability incident. Cancellation
-// is deliberately opt-in (--cancel): the first landing only reports, it
-// never kills legitimately long runs.
+// of hung runs surfaces as a single reliability incident. A scan with
+// no findings posts a recovery note and closes that issue, so each
+// episode maps to one incident lifecycle. Cancellation is deliberately
+// opt-in (--cancel): the first landing only reports, it never kills
+// legitimately long runs.
+//
+// Scope: only `queued` and `in_progress` runs are judged. Runs held in
+// `waiting`, `pending`, `requested`, or `action_required` (environment
+// approvals, concurrency queues) can legitimately sit far longer than
+// the queued threshold and are out of scope for MON-E07.
 //
 // Usage:
 //   detect-hung-runners.cjs --repo owner/repo [--exclude-run-id N]
@@ -24,9 +31,10 @@
 //     [--baseline-limit 300] [--run-url URL] [--cancel] [--dry-run]
 //     [--policy-file path] [--github-output path]
 //
-// Exit codes: 0 when detection ran (no findings, findings, or degraded
-// baseline-only failure are all successful scans), 1 when both active
-// listings failed and nothing could be scanned.
+// Exit codes: 0 when detection ran and its findings were delivered (no
+// findings, findings, or a degraded baseline-only failure are all
+// successful scans), 1 when an active listing failed, the alert could
+// not be filed, or a requested cancellation failed.
 
 const { execFileSync } = require('node:child_process');
 const { appendFileSync } = require('node:fs');
@@ -118,8 +126,8 @@ function mapGhRun(run) {
   };
 }
 
-function ghRunListArgs({ repo, status, limit }) {
-  return [
+function ghRunListArgs({ repo, status, limit, created }) {
+  const args = [
     'run',
     'list',
     '--repo',
@@ -128,20 +136,37 @@ function ghRunListArgs({ repo, status, limit }) {
     status,
     '--limit',
     String(limit),
+  ];
+  // `created` pushes the window bound into the API (`--created since..`)
+  // so --limit caps volume instead of truncating busy repos before rare
+  // workflows can contribute baseline samples.
+  if (created) {
+    args.push('--created', created);
+  }
+  args.push(
     '--json',
     'databaseId,workflowName,event,status,conclusion,createdAt,startedAt,updatedAt,url',
-  ];
+  );
+  return args;
 }
 
+// Malformed listing output must fail closed: an empty array here would
+// read as a clean scan and the workflow would go green with nothing
+// detected.
 function parseRunList(stdout) {
   let parsed;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    return [];
+    return { runs: null, error: 'run-list-invalid-json' };
   }
-  if (!Array.isArray(parsed)) return [];
-  return parsed.map(mapGhRun).filter((run) => Number.isFinite(run.runId));
+  if (!Array.isArray(parsed)) {
+    return { runs: null, error: 'run-list-not-an-array' };
+  }
+  return {
+    runs: parsed.map(mapGhRun).filter((run) => Number.isFinite(run.runId)),
+    error: null,
+  };
 }
 
 function fetchActiveRuns(
@@ -161,7 +186,12 @@ function fetchActiveRuns(
       });
       continue;
     }
-    result[key] = parseRunList(response.stdout).filter(
+    const parsed = parseRunList(response.stdout);
+    if (parsed.error) {
+      result.errors.push({ scope: `active-${status}`, detail: parsed.error });
+      continue;
+    }
+    result[key] = parsed.runs.filter(
       (run) => !excludeRunId || run.runId !== Number(excludeRunId),
     );
   }
@@ -181,8 +211,14 @@ function fetchBaselineRuns(
   },
   ghRunner = runGh,
 ) {
+  const sinceMs = nowMs - windowHours * 3600_000;
   const response = ghRunner(
-    ghRunListArgs({ repo, status: 'completed', limit }),
+    ghRunListArgs({
+      repo,
+      status: 'completed',
+      limit,
+      created: `${new Date(sinceMs).toISOString()}..`,
+    }),
   );
   if (!response.ok) {
     return {
@@ -195,8 +231,14 @@ function fetchBaselineRuns(
       ],
     };
   }
-  const sinceMs = nowMs - windowHours * 3600_000;
-  const runs = parseRunList(response.stdout)
+  const parsed = parseRunList(response.stdout);
+  if (parsed.error) {
+    return {
+      runs: [],
+      errors: [{ scope: 'baseline-completed', detail: parsed.error }],
+    };
+  }
+  const runs = parsed.runs
     .filter((run) => !excludeRunId || run.runId !== Number(excludeRunId))
     .filter(
       (run) => run.conclusion === 'success' || run.conclusion === 'failure',
@@ -259,8 +301,15 @@ function classifyHungRuns({
 }) {
   const hung = [];
   let withoutBaseline = 0;
+  let skippedMalformed = 0;
 
   for (const run of queued) {
+    if (!Number.isFinite(run.createdAtMs)) {
+      // An unparsable createdAt makes the age NaN — neither hung nor
+      // healthy. Count it so the dropped row stays visible.
+      skippedMalformed += 1;
+      continue;
+    }
     const ageSeconds = Math.floor((nowMs - run.createdAtMs) / 1000);
     if (ageSeconds > queueThresholdSeconds) {
       hung.push({
@@ -285,6 +334,10 @@ function classifyHungRuns({
     const startedMs = Number.isFinite(run.startedAtMs)
       ? run.startedAtMs
       : run.createdAtMs;
+    if (!Number.isFinite(startedMs)) {
+      skippedMalformed += 1;
+      continue;
+    }
     const ageSeconds = Math.floor((nowMs - startedMs) / 1000);
     const thresholdSeconds = Math.max(
       progressMinSeconds,
@@ -305,7 +358,7 @@ function classifyHungRuns({
   }
 
   hung.sort((a, b) => b.ageSeconds - a.ageSeconds);
-  return { hung, withoutBaseline };
+  return { hung, withoutBaseline, skippedMalformed };
 }
 
 function formatDuration(seconds) {
@@ -343,6 +396,7 @@ function buildAlertBody(detection, runUrl) {
   lines.push(
     '',
     `Unjudged in-progress runs (no trusted baseline): ${detection.withoutBaseline}`,
+    `Skipped runs (unparsable timestamps): ${detection.skippedMalformed || 0}`,
     '',
     'Cancellation is intentionally not automated. Review a run before cancelling it:',
     '`gh run cancel <run-id> -R ' + (detection.repo || '<repo>') + '`',
@@ -353,18 +407,9 @@ function buildAlertBody(detection, runUrl) {
   return lines.join('\n');
 }
 
-function fileHungRunnerAlert({
-  repo,
-  detection,
-  runUrl,
-  dryRun,
-  labels,
-  ghRunner = runGh,
-}) {
-  const body = buildAlertBody(detection, runUrl);
-
-  // Dedup against the single open alert issue: a fleet-wide hang surfaces as
-  // one incident, not one issue per run.
+// Dedup lookup for the single open alert issue: a fleet-wide hang
+// surfaces as one incident, not one issue per run.
+function findOpenAlertIssue(repo, ghRunner = runGh) {
   const search = ghRunner([
     'issue',
     'list',
@@ -379,40 +424,57 @@ function fileHungRunnerAlert({
     '--limit',
     '1',
   ]);
-  if (search.ok) {
-    let existing = [];
-    try {
-      const parsed = JSON.parse(search.stdout || '[]');
-      if (Array.isArray(parsed)) existing = parsed;
-    } catch {
-      // Malformed search output falls through to creation.
+  if (!search.ok) {
+    return { ok: false, error: search.error || 'gh issue list failed' };
+  }
+  try {
+    const parsed = JSON.parse(search.stdout || '[]');
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return { ok: true, issue: parsed[0] };
     }
-    if (existing.length > 0) {
-      if (dryRun) {
-        return { action: 'dry-run-comment', issue: existing[0] };
-      }
-      const comment = ghRunner([
-        'issue',
-        'comment',
-        String(existing[0].number),
-        '--repo',
-        repo,
-        '--body',
-        `## Recurrence at ${detection.generatedAt}\n\n${body}`,
-      ]);
-      if (!comment.ok) {
-        // Do not fall through to creation: the dedup issue exists, a second
-        // one would split the incident history.
-        return { action: 'error', error: comment.error };
-      }
-      return { action: 'commented', issue: existing[0] };
-    }
-  } else {
+  } catch {
+    // Malformed search output reads as "no open issue" — creation (or a
+    // no-op recovery) proceeds on the safe side.
+  }
+  return { ok: true, issue: null };
+}
+
+function fileHungRunnerAlert({
+  repo,
+  detection,
+  runUrl,
+  dryRun,
+  labels,
+  ghRunner = runGh,
+}) {
+  const body = buildAlertBody(detection, runUrl);
+
+  const search = findOpenAlertIssue(repo, ghRunner);
+  if (!search.ok) {
     // Search failure must not suppress creation below; record and continue.
     detection.errors.push({
       scope: 'alert-search',
-      detail: search.error || 'gh issue list failed',
+      detail: search.error,
     });
+  } else if (search.issue) {
+    if (dryRun) {
+      return { action: 'dry-run-comment', issue: search.issue };
+    }
+    const comment = ghRunner([
+      'issue',
+      'comment',
+      String(search.issue.number),
+      '--repo',
+      repo,
+      '--body',
+      `## Recurrence at ${detection.generatedAt}\n\n${body}`,
+    ]);
+    if (!comment.ok) {
+      // Do not fall through to creation: the dedup issue exists, a second
+      // one would split the incident history.
+      return { action: 'error', error: comment.error };
+    }
+    return { action: 'commented', issue: search.issue };
   }
 
   if (dryRun) {
@@ -441,6 +503,47 @@ function fileHungRunnerAlert({
       url: String(create.stdout).trim(),
     },
   };
+}
+
+// A healthy scan closes the loop on the previous episode: post a
+// recovery note and close the open dedup issue so the next incident
+// starts a fresh thread instead of accreting comments on a stale one.
+function closeRecoveredAlert({ repo, detection, dryRun, ghRunner = runGh }) {
+  const search = findOpenAlertIssue(repo, ghRunner);
+  if (!search.ok) {
+    return { action: 'search-failed', error: search.error };
+  }
+  if (!search.issue) {
+    return { action: 'none' };
+  }
+  if (dryRun) {
+    return { action: 'dry-run-close', issue: search.issue };
+  }
+  const comment = ghRunner([
+    'issue',
+    'comment',
+    String(search.issue.number),
+    '--repo',
+    repo,
+    '--body',
+    `## Recovered at ${detection.generatedAt}\n\nThis scan detected no hung runners; closing the incident.`,
+  ]);
+  if (!comment.ok) {
+    return { action: 'error', error: comment.error };
+  }
+  const close = ghRunner([
+    'issue',
+    'close',
+    String(search.issue.number),
+    '--repo',
+    repo,
+    '--reason',
+    'completed',
+  ]);
+  if (!close.ok) {
+    return { action: 'error', error: close.error };
+  }
+  return { action: 'closed', issue: search.issue };
 }
 
 // A 409 from the cancel endpoint means the run already reached a terminal
@@ -486,7 +589,9 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
     ghRunner,
   );
   errors.push(...active.errors);
-  if (active.errors.length === 2) {
+  // A scan missing either status class is blind to hangs confined to it,
+  // so any active-listing failure is a failed scan — not a green one.
+  if (active.errors.length > 0) {
     return {
       error: 'active-list-failed',
       summary: {
@@ -500,6 +605,7 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
         },
         hung: [],
         withoutBaseline: 0,
+        skippedMalformed: 0,
         scanned: { queued: 0, inProgress: 0, baselineRuns: 0 },
         alert: { action: 'none' },
         cancelled: [],
@@ -523,7 +629,7 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
     minBaselineSamples,
   });
 
-  const { hung, withoutBaseline } = classifyHungRuns({
+  const { hung, withoutBaseline, skippedMalformed } = classifyHungRuns({
     queued: active.queued,
     inProgress: active.inProgress,
     baselines,
@@ -546,6 +652,7 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
     minBaselineSamples,
     hung,
     withoutBaseline,
+    skippedMalformed,
     scanned: {
       queued: active.queued.length,
       inProgress: active.inProgress.length,
@@ -553,6 +660,7 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
     },
     baselines,
     alert: { action: 'none' },
+    recovery: { action: 'none' },
     cancelled: [],
     errors,
   };
@@ -571,6 +679,31 @@ function detectHungRunners(options = {}, ghRunner = runGh) {
         cancelHungRun({ repo, runId: run.runId }, ghRunner),
       );
     }
+  } else {
+    detection.recovery = closeRecoveredAlert({
+      repo,
+      detection,
+      dryRun,
+      ghRunner,
+    });
+    if (
+      detection.recovery.action === 'error' ||
+      detection.recovery.action === 'search-failed'
+    ) {
+      detection.errors.push({
+        scope: 'alert-recovery',
+        detail: detection.recovery.error || 'recovery close failed',
+      });
+    }
+  }
+
+  // The monitor's own delivery failures must fail the run: a green exit
+  // with no alert filed hides the very incident it was meant to report.
+  if (detection.alert.action === 'error') {
+    return { error: 'alert-failed', summary: detection };
+  }
+  if (detection.cancelled.some((entry) => entry.action === 'failed')) {
+    return { error: 'cancel-failed', summary: detection };
   }
 
   return { error: null, summary: detection };
@@ -583,13 +716,18 @@ function compactSummary(summary) {
     summary.alert.action === 'created' && summary.alert.issue
       ? `created#${summary.alert.issue.number}`
       : summary.alert.action;
-  return [
+  const parts = [
     `hung=${summary.hung.length}`,
     `queued=${queued}`,
     `in_progress=${inProgress}`,
     `without_baseline=${summary.withoutBaseline}`,
+    `skipped_malformed=${summary.skippedMalformed || 0}`,
     `alert=${alert}`,
-  ].join(' ');
+  ];
+  if (summary.recovery && summary.recovery.action === 'closed') {
+    parts.push(`recovery=closed#${summary.recovery.issue.number}`);
+  }
+  return parts.join(' ');
 }
 
 function main() {
@@ -668,7 +806,9 @@ module.exports = {
   computeBaselines,
   classifyHungRuns,
   buildAlertBody,
+  findOpenAlertIssue,
   fileHungRunnerAlert,
+  closeRecoveredAlert,
   cancelHungRun,
   detectHungRunners,
   compactSummary,

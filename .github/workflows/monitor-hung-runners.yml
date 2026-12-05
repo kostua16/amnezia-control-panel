@@ -26,12 +26,18 @@ on:
         type: boolean
         default: false
 
+# One constant group serializes every run of this monitor: a branch
+# dispatch overlapping the scheduled scan would race the dedup issue
+# check-then-create and could double-cancel the same run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 env:
   NODE_VERSION: '24.x'
+
+permissions:
+  contents: read
 
 jobs:
   fleet-gate:
@@ -65,9 +71,12 @@ jobs:
     name: Detect hung runners (MON-E07)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # actions: write covers the manual cancel override (POST
+    # .../actions/runs/{id}/cancel); alert-only scheduled runs never
+    # exercise it, but the grant must match the documented capability.
     permissions:
       contents: read
-      actions: read
+      actions: write
       issues: write
     steps:
       # Detection reads the live fleet, not branch-local state, so it always
@@ -93,12 +102,19 @@ jobs:
       - name: Detect hung runners
         id: hung
         shell: bash
+        # Dispatch inputs reach the shell only through env: — textual ${{ }}
+        # substitution before bash parses the step is a script-injection
+        # sink while GH_TOKEN is in the environment.
         env:
+          CANCEL_HUNG_RUNS: ${{ github.event.inputs.cancel_hung_runs || 'false' }}
           GH_TOKEN: ${{ secrets.GH_PAT }}
+          PROGRESS_MIN_SECONDS: ${{ github.event.inputs.progress_min_seconds || '600' }}
+          PROGRESS_P95_MULTIPLIER: ${{ github.event.inputs.progress_p95_multiplier || '2' }}
+          QUEUE_THRESHOLD_SECONDS: ${{ github.event.inputs.queue_threshold_seconds || '900' }}
         run: |
           result_file="$RUNNER_TEMP/hung-runner-results.json"
           cancel_flag=""
-          if [ "${{ github.event.inputs.cancel_hung_runs || 'false' }}" = "true" ]; then
+          if [ "$CANCEL_HUNG_RUNS" = "true" ]; then
             cancel_flag="--cancel"
           fi
           set +e
@@ -106,9 +122,9 @@ jobs:
             --repo "${{ github.repository }}" \
             --exclude-run-id "${{ github.run_id }}" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            --queue-threshold-seconds "${{ github.event.inputs.queue_threshold_seconds || '900' }}" \
-            --progress-p95-multiplier "${{ github.event.inputs.progress_p95_multiplier || '2' }}" \
-            --progress-min-seconds "${{ github.event.inputs.progress_min_seconds || '600' }}" \
+            --queue-threshold-seconds "$QUEUE_THRESHOLD_SECONDS" \
+            --progress-p95-multiplier "$PROGRESS_P95_MULTIPLIER" \
+            --progress-min-seconds "$PROGRESS_MIN_SECONDS" \
             $cancel_flag \
             --github-output "$GITHUB_OUTPUT" > "$result_file"
           detect_status=$?

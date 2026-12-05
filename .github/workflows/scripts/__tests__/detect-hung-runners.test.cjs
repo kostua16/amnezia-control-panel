@@ -171,6 +171,18 @@ test('fetchActiveRuns records a listing failure without dropping the other listi
   assert.equal(result.inProgress.length, 1);
 });
 
+test('fetchActiveRuns fails closed on malformed gh run list JSON', () => {
+  const gh = makeGh([
+    { ok: true, stdout: '{"truncated": tru' },
+    { ok: true, stdout: runListStdout([]) },
+  ]);
+  const result = fetchActiveRuns({ repo: 'o/r' }, gh);
+  assert.equal(result.queued.length, 0);
+  assert.equal(result.errors.length, 1);
+  assert.equal(result.errors[0].scope, 'active-queued');
+  assert.equal(result.errors[0].detail, 'run-list-invalid-json');
+});
+
 // ── fetchBaselineRuns ─────────────────────────────────────────────────
 
 test('fetchBaselineRuns filters conclusion, window, and computes durations', () => {
@@ -202,6 +214,22 @@ test('fetchBaselineRuns filters conclusion, window, and computes durations', () 
   assert.deepEqual(result.errors, []);
   assert.equal(result.runs.length, 2);
   assert.equal(result.runs[0].durationSeconds, 300);
+  // The window is enforced by the API (`--created since..`), so --limit
+  // caps volume instead of truncating busy repos ahead of rare workflows.
+  const createdIdx = gh.calls[0].indexOf('--created');
+  assert.ok(createdIdx > -1);
+  assert.equal(
+    gh.calls[0][createdIdx + 1],
+    `${new Date(NOW - 168 * 3600_000).toISOString()}..`,
+  );
+});
+
+test('fetchBaselineRuns fails closed on malformed gh run list JSON', () => {
+  const gh = makeGh([{ ok: true, stdout: 'not json at all' }]);
+  const result = fetchBaselineRuns({ repo: 'o/r', nowMs: NOW }, gh);
+  assert.equal(result.runs.length, 0);
+  assert.equal(result.errors[0].scope, 'baseline-completed');
+  assert.equal(result.errors[0].detail, 'run-list-invalid-json');
 });
 
 test('fetchBaselineRuns reports a failed listing', () => {
@@ -362,6 +390,28 @@ test('an in_progress run without a trusted baseline is counted, not judged', () 
   });
   assert.equal(result.hung.length, 0);
   assert.equal(result.withoutBaseline, 1);
+});
+
+test('runs with unparsable timestamps are counted as skipped, not dropped', () => {
+  const result = classifyHungRuns({
+    queued: [
+      { runId: 1, workflow: 'CI', event: 'push', url: 'u', createdAtMs: NaN },
+    ],
+    inProgress: [
+      {
+        runId: 2,
+        workflow: 'CI',
+        event: 'push',
+        url: 'u',
+        startedAtMs: NaN,
+        createdAtMs: NaN,
+      },
+    ],
+    baselines: { CI: { p95Seconds: 300, samples: 10 } },
+    nowMs: NOW,
+  });
+  assert.equal(result.hung.length, 0);
+  assert.equal(result.skippedMalformed, 2);
 });
 
 // ── alert filing ──────────────────────────────────────────────────────
@@ -549,7 +599,7 @@ test('detectHungRunners detects a hung queued run and files the alert issue', ()
   assert.deepEqual(result.summary.cancelled, []);
   assert.equal(
     compactSummary(result.summary),
-    'hung=1 queued=1 in_progress=0 without_baseline=0 alert=created#120',
+    'hung=1 queued=1 in_progress=0 without_baseline=0 skipped_malformed=0 alert=created#120',
   );
 });
 
@@ -566,20 +616,98 @@ test('detectHungRunners detects an in_progress run past 2x p95 and counts withou
 });
 
 test('detectHungRunners files no alert when nothing is hung', () => {
-  const gh = makeGh([...fullScanReplies()]);
+  const gh = makeGh([...fullScanReplies(), { ok: true, stdout: '[]' }]);
   const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
   assert.equal(result.error, null);
   assert.equal(result.summary.hung.length, 0);
   assert.equal(result.summary.alert.action, 'none');
-  assert.equal(gh.calls.length, 3); // no issue list/create calls
+  // A healthy scan still checks for an open incident to recover, but
+  // files nothing when none exists.
+  assert.equal(result.summary.recovery.action, 'none');
+  assert.equal(gh.calls.length, 4);
 });
 
-test('detectHungRunners fails visibly only when both active listings fail', () => {
+test('detectHungRunners fails the run when the alert cannot be filed', () => {
   const gh = makeGh([
-    { ok: false, error: 'gh: HTTP 502' },
-    { ok: false, error: 'gh: HTTP 502' },
+    ...fullScanReplies({ hungQueued: true }),
+    { ok: true, stdout: '[]' },
+    { ok: false, error: 'gh: HTTP 403' },
   ]);
   const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
+  assert.equal(result.error, 'alert-failed');
+  assert.equal(result.summary.alert.action, 'error');
+});
+
+test('detectHungRunners fails the run when a requested cancellation fails', () => {
+  const gh = makeGh([
+    ...fullScanReplies({ hungQueued: true }),
+    { ok: true, stdout: '[]' },
+    { ok: true, stdout: 'https://github.com/o/r/issues/150\n' },
+    { ok: false, error: 'gh: HTTP 403' },
+  ]);
+  const result = detectHungRunners(
+    { repo: 'o/r', nowMs: NOW, cancel: true },
+    gh,
+  );
+  assert.equal(result.error, 'cancel-failed');
+  assert.equal(result.summary.cancelled[0].action, 'failed');
+});
+
+test('detectHungRunners closes the open incident on a healthy scan', () => {
+  const gh = makeGh([
+    ...fullScanReplies(),
+    {
+      ok: true,
+      stdout: JSON.stringify([
+        { number: 77, url: 'https://github.com/o/r/issues/77' },
+      ]),
+    },
+    { ok: true, stdout: '' },
+    { ok: true, stdout: '' },
+  ]);
+  const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
+  assert.equal(result.error, null);
+  assert.equal(result.summary.hung.length, 0);
+  assert.equal(result.summary.recovery.action, 'closed');
+  assert.equal(result.summary.recovery.issue.number, 77);
+  assert.equal(gh.calls[3][1], 'list');
+  assert.equal(gh.calls[4][1], 'comment');
+  assert.ok(gh.calls[4].join(' ').includes('## Recovered at'));
+  assert.equal(gh.calls[5][1], 'close');
+  assert.equal(
+    compactSummary(result.summary),
+    'hung=0 queued=0 in_progress=0 without_baseline=0 skipped_malformed=0 alert=none recovery=closed#77',
+  );
+});
+
+test('a failed recovery close is recorded as a scoped error, not silence', () => {
+  const gh = makeGh([
+    ...fullScanReplies(),
+    {
+      ok: true,
+      stdout: JSON.stringify([
+        { number: 77, url: 'https://github.com/o/r/issues/77' },
+      ]),
+    },
+    { ok: false, error: 'gh: HTTP 403' },
+  ]);
+  const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
+  assert.equal(result.error, null);
+  assert.equal(result.summary.recovery.action, 'error');
+  assert.ok(result.summary.errors.some((e) => e.scope === 'alert-recovery'));
+});
+
+test('detectHungRunners fails visibly when any active listing fails', () => {
+  const gh = makeGh([
+    { ok: false, error: 'gh: HTTP 502' },
+    {
+      ok: true,
+      stdout: runListStdout([ghRun({ databaseId: 31, status: 'in_progress' })]),
+    },
+  ]);
+  const result = detectHungRunners({ repo: 'o/r', nowMs: NOW }, gh);
+  // A scan missing one status class is blind to hangs confined to it, so
+  // even a fully healthy in_progress listing cannot make the scan green.
   assert.equal(result.error, 'active-list-failed');
   assert.deepEqual(result.summary.hung, []);
   assert.equal(result.summary.alert.action, 'none');
@@ -690,10 +818,24 @@ test('monitor-hung-runners.yml wires the script on a schedule with a manual-only
   assert.match(yaml, /--progress-p95-multiplier/);
   assert.match(yaml, /--progress-min-seconds/);
 
-  // Cancellation is a manual dispatch override, never wired into schedule
+  // Cancellation is a manual dispatch override: the only --cancel literal
+  // is the cancel_flag assignment guarded by the dispatch-only input, and
+  // the node invocation consumes the variable, never the literal.
   assert.match(yaml, /cancel_hung_runs/);
   assert.match(yaml, /default: false/);
-  assert.doesNotMatch(yaml, /n\s+--cancel/);
+  assert.equal((yaml.match(/--cancel/g) || []).length, 1);
+  assert.match(
+    yaml,
+    /CANCEL_HUNG_RUNS: \$\{\{ github\.event\.inputs\.cancel_hung_runs \|\| 'false' \}\}/,
+  );
+  assert.match(yaml, /if \[ "\$CANCEL_HUNG_RUNS" = "true" \]; then/);
+  assert.match(yaml, /cancel_flag="--cancel"/);
+  assert.match(yaml, /\$cancel_flag \\/);
+
+  // Dispatch inputs reach the shell through env:, never as textual ${{ }}
+  // substitution inside the run script (a script-injection sink).
+  const runBlock = yaml.slice(yaml.indexOf('run: |'));
+  assert.doesNotMatch(runBlock, /github\.event\.inputs/);
 
   // Fleet back-pressure gate protects the schedule
   assert.match(yaml, /fleet-back-pressure/);
