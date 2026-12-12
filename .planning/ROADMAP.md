@@ -243,6 +243,7 @@ Plans:
 **Depends on:** Phase 13.4
 **Requirements:** One imported artifact per wave so the scheduled executor can process up to four plans per day.
 **Tracking:** Reserved queue phase (GSD backlog sentinel); its tally is tracked separately and excluded from milestone progress.
+**Status:** Paused since 2026-11-26 — the fleet back-pressure gate skips the scheduled executor's `execute` job while open automation-family PRs (claude-*/codex/* heads) number >= 8; 38 were open on 2026-12-12 (mostly planning-intake promotion PRs awaiting merge). Runs conclude green, so no failure issue fires. Resume by draining open automation PRs below the threshold or adjusting the gate for this workflow (#1334).
 **Plans:** 50/114 plans executed
 
 ## ✅ Shipped milestone phase details (v1.0, v1.1)

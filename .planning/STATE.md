@@ -4,9 +4,9 @@ milestone: post-v1.1
 milestone_name: Developer automation governance
 status: executing
 stopped_at: null
-last_updated: "2026-11-26T16:00:00.000Z"
-last_activity: 2026-11-26
-last_activity_desc: "Completed quick task 261125-pte: PR #1251 review fixes (GSD 1.23.0, Phase 999 tracked separately)"
+last_updated: "2026-12-12T11:45:00.000Z"
+last_activity: 2026-12-12
+last_activity_desc: "Annotated Phase 999 queue pause: fleet back-pressure gate skips the scheduled gsd-planning-execute runs while open automation PRs >= 8 (#1334)"
 progress:
   total_phases: 4
   completed_phases: 4
@@ -28,9 +28,9 @@ progress:
 
 Phase: 999 (gh-planning-execution-queue) — EXECUTING
 Plan: 50 of 114
-Status: Executing Phase 999
-Last activity: 2026-11-26
-Last Activity Description: Completed quick task 261125-pte: PR #1251 review fixes (GSD 1.23.0, Phase 999 tracked separately)
+Status: Executing Phase 999 (queue paused since 2026-11-26: the fleet back-pressure gate skips the scheduled gsd-planning-execute `execute` job while open automation PRs >= 8 — 38 open on 2026-12-12, mostly planning-intake promotion PRs. Runs stay green because a gate skip is not a failure, so report-failure never fires. See #1334.)
+Last activity: 2026-12-12
+Last Activity Description: Annotated Phase 999 queue pause: scheduled executor blocked by fleet back-pressure (38 open automation PRs >= 8), not disabled or failing (#1334)
 
 Progress: [██████████] 100%
 
