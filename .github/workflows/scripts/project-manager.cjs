@@ -56,18 +56,32 @@ const MAX_ALIGNMENT_FIX_ROUNDS = Number(
 const MAX_FIX_REVIEW_ROUNDS = Number(
   PM_ALIGNMENT_POLICY.maxFixReviewRounds ?? 3,
 );
-// Only comments from these logins may carry project-manager state. Empty means
-// unrestricted (legacy behavior). "[bot]" suffixes and case are ignored because
-// REST and gh pr view spell the same bot differently.
+// Only comments from these logins may carry project-manager state. "[bot]"
+// suffixes and case are ignored because REST and gh pr view spell the same bot
+// differently. The list fails closed: when policy.json is missing, unparseable
+// or lists nothing, fall back to the workflow bot and the repository owner
+// instead of trusting every commenter.
 const normalizeLogin = (login) =>
   String(login ?? '')
     .replace(/\[bot\]$/i, '')
     .toLowerCase();
+const configuredStateAuthors = Array.isArray(
+  PM_ALIGNMENT_POLICY.trustedStateAuthors,
+)
+  ? PM_ALIGNMENT_POLICY.trustedStateAuthors.filter(
+      (login) => typeof login === 'string' && login.trim(),
+    )
+  : [];
 const TRUSTED_STATE_AUTHORS = (
-  Array.isArray(PM_ALIGNMENT_POLICY.trustedStateAuthors)
-    ? PM_ALIGNMENT_POLICY.trustedStateAuthors
-    : []
-).map(normalizeLogin);
+  configuredStateAuthors.length > 0
+    ? configuredStateAuthors
+    : [
+        'github-actions',
+        String(process.env.GITHUB_REPOSITORY ?? '').split('/')[0],
+      ]
+)
+  .map(normalizeLogin)
+  .filter(Boolean);
 const MERGE_POLICY_REFUSAL_TRACKERS =
   PM_ALIGNMENT_POLICY.mergePolicyRefusalTrackers ?? [];
 const PROTECTED_MERGE_AUTHORITY_PATHS =
@@ -2666,7 +2680,6 @@ function isTrustedStateComment(
   comment,
   trustedAuthors = TRUSTED_STATE_AUTHORS,
 ) {
-  if (trustedAuthors.length === 0) return true;
   const login = comment?.user?.login ?? comment?.author?.login ?? '';
   return trustedAuthors.includes(normalizeLogin(login));
 }

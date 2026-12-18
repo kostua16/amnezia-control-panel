@@ -2785,7 +2785,9 @@ test('PM-policy-refusal: only trusted authors may carry project-manager state', 
   assert.equal(isTrustedStateComment(cliBot, trusted), true);
   assert.equal(isTrustedStateComment(stranger, trusted), false);
   assert.equal(isTrustedStateComment({}, trusted), false);
-  assert.equal(isTrustedStateComment(stranger, []), true);
+  // An empty or missing list fails closed instead of trusting everyone.
+  assert.equal(isTrustedStateComment(mine, []), false);
+  assert.equal(isTrustedStateComment(stranger, []), false);
 });
 
 test('PM-policy-refusal: a newer forged state comment is ignored', () => {
@@ -2806,4 +2808,22 @@ test('PM-policy-refusal: a newer forged state comment is ignored', () => {
   const state = latestProjectManagerState([real, forged]);
   assert.equal(state.headSha, 'real-head');
   assert.equal(state.mergePolicyRefusal, '');
+});
+
+test('PM-policy-refusal: production policy pins the trusted state authors', () => {
+  const policy = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, '../../policy.json'), 'utf8'),
+  );
+  const authors = policy.projectManager.trustedStateAuthors;
+  assert.ok(Array.isArray(authors) && authors.length > 0);
+  assert.ok(authors.includes('kostua16'));
+  assert.ok(authors.includes('github-actions'));
+  // The module default (no explicit list argument) is built from that policy.
+  assert.equal(isTrustedStateComment({ user: { login: 'kostua16' } }), true);
+  assert.equal(
+    isTrustedStateComment({ user: { login: 'github-actions[bot]' } }),
+    true,
+  );
+  assert.equal(isTrustedStateComment({ user: { login: 'attacker' } }), false);
+  assert.equal(isTrustedStateComment({}), false);
 });
