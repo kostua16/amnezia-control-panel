@@ -243,6 +243,7 @@ Plans:
 **Depends on:** Phase 13.4
 **Requirements:** One imported artifact per wave so the scheduled executor can process up to four plans per day.
 **Tracking:** Reserved queue phase (GSD backlog sentinel); its tally is tracked separately and excluded from milestone progress.
+**Note:** 2026-12-12 — the fleet back-pressure gate skips the scheduled executor's `execute` and `promote-deferred` jobs only on `schedule` events while open automation-family PRs (claude-*, claude/*, codex/* heads) number >= 8; 38 were open on 2026-12-12 (mostly planning-intake promotion PRs awaiting merge). This is a conditional skip that clears itself once the open-PR count drops below the threshold, not a lifecycle pause, and runs conclude green so no failure issue fires. Immediate resume path: `workflow_dispatch` on `gsd-planning-execute.yml` with `dry_run` set to `false` — the gate is schedule-only, but the input defaults to `true`, and a default dispatch only selects and validates intake (every import/execute step is gated on `dry_run != 'true'`); pass `max_plans` above 1 to process more than one artifact, since only scheduled runs are capped at 1. Slower paths are draining open automation PRs below the threshold or adjusting the gate for this workflow (#1334).
 **Plans:** 50/114 plans executed
 
 ## ✅ Shipped milestone phase details (v1.0, v1.1)
