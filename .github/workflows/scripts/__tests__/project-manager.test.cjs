@@ -3219,7 +3219,7 @@ test(
 );
 
 test(
-  'PM-tracker-comment: finds an older marker comment behind newer unrelated comments on a later page',
+  'PM-tracker-comment: finds the marker comment when it is older and only on a later page',
   { skip: skipNonPosix },
   (t) => {
     const { candidate, plan, apply } = policyRefusalFixture(t);
@@ -3227,14 +3227,6 @@ test(
     const base = { user: { login: 'kostua16' } };
     const result = apply(exactPolicyRefusal, undefined, {
       TEST_TRACKER_COMMENTS: JSON.stringify([
-        [
-          {
-            ...base,
-            id: 9001,
-            created_at: '2026-07-01T09:00:00Z',
-            body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
-          },
-        ],
         [
           {
             ...base,
@@ -3247,6 +3239,14 @@ test(
             id: 9003,
             created_at: '2026-07-03T09:00:00Z',
             body: 'another unrelated newer comment',
+          },
+        ],
+        [
+          {
+            ...base,
+            id: 9001,
+            created_at: '2026-07-01T09:00:00Z',
+            body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
           },
         ],
       ]),
