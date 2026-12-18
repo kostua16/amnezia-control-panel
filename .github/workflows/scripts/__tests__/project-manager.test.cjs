@@ -2,6 +2,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
 
 const {
   PR_PRODUCER_REGISTRY,
@@ -2302,4 +2305,217 @@ test('PM65b: CI job failures do not trigger the policy rerun lane', () => {
     { now: NOW, workflowRuns: [] },
   );
   assert.equal(action?.actionKey, 'fix');
+});
+
+function policyRefusalFixture(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-policy-test-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const cli = path.resolve(__dirname, '../project-manager.cjs');
+  const callsFile = path.join(cwd, 'calls.jsonl');
+  const stateFile = path.join(cwd, 'snapshot.json');
+  const planFile = path.join(cwd, 'plan.json');
+  const outputFile = path.join(cwd, 'outputs.txt');
+  const candidate = readyPr({
+    number: 1269,
+    labels: ['flow/manual-only', 'ai-review-passed', 'security-review-passed'],
+    files: [{ path: 'docs/example.md' }],
+    projectManagerState: { headSha: 'abc123', readySince: READY_9H },
+  });
+  fs.writeFileSync(
+    path.join(cwd, 'gh'),
+    '#!' +
+      process.execPath +
+      '\n' +
+      [
+        "const fs = require('node:fs');",
+        'const args = process.argv.slice(2);',
+        "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
+        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(JSON.stringify([[{ id: 177, body: '<!-- project-manager-pr-state -->' }]]));",
+        "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
+      ].join('\n'),
+    { mode: 0o755 },
+  );
+  function run(args, extra = {}) {
+    return spawnSync(process.execPath, [cli, ...args], {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: cwd + path.delimiter + process.env.PATH,
+        GH_TOKEN: '',
+        GITHUB_TOKEN: '',
+        GITHUB_REPOSITORY: 'kostua16/amnezia-control-panel',
+        GITHUB_RUN_ID: '50252684685',
+        PM_MERGE_POLICY_REVISION: '',
+        TEST_CALLS: callsFile,
+        ...extra,
+      },
+    });
+  }
+  function plan(prs, extra) {
+    fs.writeFileSync(stateFile, JSON.stringify({ openPullRequests: prs }));
+    fs.writeFileSync(outputFile, '');
+    const result = run(
+      [
+        '--state-file',
+        stateFile,
+        '--route',
+        'prs',
+        '--alignment-mode',
+        'enforce',
+        '--now',
+        NOW,
+        '--plan-file',
+        planFile,
+        '--github-output',
+        outputFile,
+      ],
+      extra,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return fs.readFileSync(outputFile, 'utf8');
+  }
+  function apply(message, extraAction) {
+    if (extraAction) {
+      const planned = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+      planned.actions.push(extraAction);
+      fs.writeFileSync(planFile, JSON.stringify(planned));
+    }
+    fs.writeFileSync(callsFile, '');
+    const result = run(
+      [
+        '--apply-plan',
+        planFile,
+        '--dry-run',
+        'false',
+        '--review-json',
+        JSON.stringify({
+          decision: 'merge',
+          reason: 'valid review after an earlier recovered warning',
+        }),
+      ],
+      { TEST_REFUSAL: message },
+    );
+    const calls = fs
+      .readFileSync(callsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(JSON.parse);
+    return { ...result, calls };
+  }
+  return { candidate, plan, apply };
+}
+
+const exactPolicyRefusal =
+  'X Pull request kostua16/amnezia-control-panel#1269 is not mergeable: the base branch policy prohibits the merge.';
+
+test('PM-policy-refusal: persist known refusal, continue the queue, skip unchanged paid review', (t) => {
+  const { candidate, plan, apply } = policyRefusalFixture(t);
+  assert.match(plan([candidate]), /review_pr_number=1269/);
+  const result = apply(exactPolicyRefusal, {
+    type: 'dispatch-workflow',
+    workflow: 'pr-finalizer.yml',
+    ref: 'main',
+    inputs: { pr_number: '73' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(
+    result.calls.some(
+      (args) =>
+        args.join(' ') === 'pr merge 1269 --squash --match-head-commit abc123',
+    ),
+  );
+  assert.ok(
+    result.calls.some(
+      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+    ),
+  );
+  assert.ok(
+    result.calls.some((args) => args.slice(0, 2).join(' ') === 'workflow run'),
+  );
+  assert.ok(
+    !result.calls.some((args) =>
+      ['issue create', 'workflow run triage.yml'].some((prefix) =>
+        args.join(' ').startsWith(prefix),
+      ),
+    ),
+  );
+  const patches = result.calls.flatMap((args) =>
+    args.filter(
+      (arg) =>
+        arg.startsWith('body=') &&
+        arg.includes('<!-- project-manager-pr-state -->'),
+    ),
+  );
+  const refusalBody = patches.find((arg) =>
+    arg.includes('- Last action: merge-policy-refused'),
+  );
+  const state = parseStateComment(refusalBody);
+  assert.match(state.mergePolicyRefusal, /^[a-f0-9]{64}$/);
+  assert.equal(state.directMergeReview, 'not-run');
+  assert.ok(
+    !patches.some((arg) => arg.includes('- Direct merge review: merge')),
+  );
+
+  const unchanged = {
+    ...candidate,
+    projectManagerState: state,
+    updatedAt: '2026-07-01T10:16:00.000Z',
+    comments: [{ body: 'unrelated new comment' }],
+    labels: [...candidate.labels].reverse(),
+  };
+  assert.match(plan([unchanged]), /review_required=false/);
+  assert.match(
+    plan([unchanged, { ...candidate, number: 1270 }]),
+    /review_pr_number=1270/,
+  );
+  assert.match(
+    plan([{ ...unchanged, headRefOid: 'def456' }]),
+    /review_pr_number=1269/,
+  );
+  assert.match(
+    plan([{ ...unchanged, mergeStateStatus: 'CLEAN' }]),
+    /review_pr_number=1269/,
+  );
+  assert.match(
+    plan([
+      {
+        ...unchanged,
+        reviews: [
+          {
+            state: 'APPROVED',
+            authorAssociation: 'OWNER',
+            submittedAt: NOW,
+            commit: { oid: 'abc123' },
+          },
+        ],
+      },
+    ]),
+    /review_pr_number=1269/,
+  );
+  assert.match(
+    plan([unchanged], { PM_MERGE_POLICY_REVISION: '2' }),
+    /review_pr_number=1269/,
+  );
+});
+
+test('PM-policy-refusal: other terminal errors stay failures for the ordinary reporter', (t) => {
+  const { candidate, plan, apply } = policyRefusalFixture(t);
+  plan([candidate]);
+  for (const error of [
+    'HTTP 503',
+    exactPolicyRefusal.replace('#1269', '#1270'),
+  ]) {
+    const result = apply(error);
+    assert.notEqual(result.status, 0);
+    assert.ok(
+      !result.calls.some((args) => args.join(' ').startsWith('issue comment')),
+    );
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('Last action: merge-policy-refused')),
+    );
+  }
 });

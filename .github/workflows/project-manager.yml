@@ -100,6 +100,7 @@ jobs:
           PR_LIMIT: ${{ github.event.inputs.pr_limit || '15' }}
           ISSUE_LIMIT: ${{ github.event.inputs.issue_limit || '15' }}
           PM_ALIGNMENT_MODE: ${{ github.event.inputs.alignment_mode || vars.PM_ALIGNMENT_MODE || 'off' }}
+          PM_MERGE_POLICY_REVISION: ${{ vars.PM_MERGE_POLICY_REVISION }}
         run: |
           node .github/workflows/scripts/project-manager.cjs \
             --dry-run "$DRY_RUN" \

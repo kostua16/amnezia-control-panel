@@ -2,6 +2,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 
 const { execFileSync } = require('child_process');
+const { createHash } = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 const { isTrackingIssue } = require('./lib/tracking-issue.cjs');
@@ -343,6 +344,7 @@ function normalizeState(pr) {
 
   return {
     headSha,
+    mergePolicyRefusal: raw.mergePolicyRefusal ?? '',
     readySince: raw.readySince ?? raw.ready_since ?? '',
     lastAction: raw.lastAction ?? raw.last_action ?? '',
     lastActionAt: raw.lastActionAt ?? raw.last_action_at ?? '',
@@ -813,6 +815,7 @@ function makeStatePatch(pr, state, actionKey, now, extra = {}) {
       readySince: extra.readySince ?? state.readySince,
       lastAction: actionKey,
       lastActionAt: now,
+      mergePolicyRefusal: extra.mergePolicyRefusal ?? state.mergePolicyRefusal,
       directMergeReview:
         extra.directMergeReview ?? state.directMergeReview ?? 'not-run',
       directMergeReviewAt:
@@ -1731,6 +1734,66 @@ function duplicateAutomationPrActions(prs, now) {
   return actions;
 }
 
+// Do not hash the PR's updatedAt, run ID, or comments: the manager itself
+// changes those on a refusal. Only reconsider on meaningful merge evidence.
+function mergePolicyFingerprint(pr, revision = '') {
+  const head = pr.headRefOid ?? pr.headSha;
+  if (!head) return '';
+  const checks = checkStatus(pr);
+  const reviews = (pr.reviews ?? [])
+    .filter((review) =>
+      ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(
+        String(review.state ?? '').toUpperCase(),
+      ),
+    )
+    .map((review) =>
+      JSON.stringify([
+        review.id ?? review.databaseId ?? '',
+        review.author?.login ?? review.user?.login ?? '',
+        review.state,
+        review.commit_id ?? review.commitId ?? review.commit?.oid ?? '',
+        review.submittedAt ?? review.submitted_at ?? '',
+      ]),
+    )
+    .sort();
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        head,
+        pr.baseRefName ?? '',
+        pr.mergeable ?? '',
+        pr.mergeStateStatus ?? '',
+        normalizeLabels(pr.labels).sort(),
+        checks.status,
+        [...(checks.failing ?? checks.failed ?? [])].sort(),
+        [...(checks.pending ?? [])].sort(),
+        [...(checks.missing ?? [])].sort(),
+        reviews,
+        revision,
+      ]),
+    )
+    .digest('hex');
+}
+
+function withMergePolicyContext(action, context) {
+  if (!action || !context) return action;
+  if (action.type === 'compound') {
+    return {
+      ...action,
+      actions: action.actions.map((child) =>
+        withMergePolicyContext(child, context),
+      ),
+    };
+  }
+  if (
+    action.type === 'merge-pr' ||
+    action.type === 'direct-merge-review-required'
+  ) {
+    return { ...action, mergePolicyContext: context };
+  }
+  return action;
+}
+
 function decidePrAction(pr, options = {}) {
   const now = options.now ?? DEFAULT_NOW;
   const alignmentEnforced = alignmentModeOf(options) === 'enforce';
@@ -1986,10 +2049,27 @@ function decidePrAction(pr, options = {}) {
     if (stalled) return stalled;
   }
 
+  const policyFingerprint = isManualOnly(pr)
+    ? mergePolicyFingerprint(pr, options.mergePolicyRevision)
+    : '';
+  if (policyFingerprint && state.mergePolicyRefusal === policyFingerprint) {
+    return withReadyState;
+  }
   const manual = alignmentEnforced
     ? alignmentManualOnlyAction(pr, state, readySince, now)
     : manualOnlyAction(pr, state, readySince, now);
-  if (manual) return manual;
+  if (manual) {
+    const refusal = policyFingerprint
+      ? makeStatePatch(pr, state, 'merge-policy-refused', now, {
+          readySince,
+          mergePolicyRefusal: policyFingerprint,
+          directMergeReview: 'not-run',
+          directMergeReviewAt: '',
+          alignmentVetoExpiresAt: '',
+        })
+      : null;
+    return withMergePolicyContext(manual, refusal);
+  }
 
   const blockedClock = blockedClockPatch(pr, state, readySince, now);
   if (blockedClock) return blockedClock;
@@ -2012,7 +2092,7 @@ function selectRoute(snapshot, options = {}) {
   return 'low-load';
 }
 
-function noActionReason(pr, decision, state, now) {
+function noActionReason(pr, decision, state, now, options = {}) {
   if (decision?.reason) return decision.reason;
   if (!isOpenPr(pr)) return 'PR is closed or already merged.';
   if (pr.isDraft) return 'PR is draft.';
@@ -2032,6 +2112,14 @@ function noActionReason(pr, decision, state, now) {
     cooldownActive(state, 'rebase', now)
   ) {
     return 'Stale Code Review needs rebase, but /rebase is inside cooldown.';
+  }
+  if (
+    isManualOnly(pr) &&
+    state.mergePolicyRefusal &&
+    state.mergePolicyRefusal ===
+      mergePolicyFingerprint(pr, options.mergePolicyRevision)
+  ) {
+    return 'Unchanged manual-only PR previously refused by the base branch policy; no paid review.';
   }
   if (isReady(pr) && isManualOnly(pr)) {
     if (
@@ -2086,7 +2174,7 @@ function planPrRoute(snapshot, options = {}) {
     decisions.push({
       pr: pr.number,
       action: decision?.actionKey ?? decision?.type ?? 'none',
-      reason: noActionReason(pr, decision, state, now),
+      reason: noActionReason(pr, decision, state, now, options),
     });
     actions.push(...flattenAction(decision));
   }
@@ -2501,6 +2589,7 @@ function parseStateComment(body) {
   const lines = text.split(/\r?\n/);
   return {
     headSha: valueFromLine(lines, '- Head SHA:'),
+    mergePolicyRefusal: valueFromLine(lines, '- Merge policy refusal:'),
     readySince: valueFromLine(lines, '- Ready since:'),
     lastAction: valueFromLine(lines, '- Last action:'),
     lastActionAt: valueFromLine(lines, '- Last action at:'),
@@ -2994,6 +3083,7 @@ function enrichPullRequest(pr) {
         'baseRefName',
         'labels',
         'mergeable',
+        'mergeStateStatus',
         'autoMergeRequest',
         'updatedAt',
         'createdAt',
@@ -3216,6 +3306,9 @@ function renderStateBody(state) {
     `- Last action at: ${state.lastActionAt ?? ''}`,
     `- Direct merge review: ${state.directMergeReview ?? 'not-run'}`,
     `- Direct merge review at: ${state.directMergeReviewAt ?? ''}`,
+    ...(state.mergePolicyRefusal
+      ? [`- Merge policy refusal: ${state.mergePolicyRefusal}`]
+      : []),
     `- Workflow issue: ${state.workflowIssueNumber ?? ''}`,
     `- Workflow issue URL: ${state.workflowIssueUrl ?? ''}`,
     `- Blocked since: ${state.blockedSince ?? ''}`,
@@ -3275,11 +3368,16 @@ function upsertPrStateComment(number, body, options = {}) {
     return;
   }
 
-  const comments = ghJson(
-    ['api', `repos/${repository}/issues/${number}/comments`, '--paginate'],
+  const commentPages = ghJson(
+    [
+      'api',
+      `repos/${repository}/issues/${number}/comments`,
+      '--paginate',
+      '--slurp',
+    ],
     [],
   );
-  const existing = sortNewest(comments).find((comment) =>
+  const existing = sortNewest(commentPages.flat()).find((comment) =>
     String(comment.body ?? '').includes(STATE_MARKER),
   );
 
@@ -3296,6 +3394,65 @@ function upsertPrStateComment(number, body, options = {}) {
   }
 
   gh(['pr', 'comment', String(number), '--body', body]);
+}
+
+function isTerminalMergePolicyRefusal(error, number) {
+  if (error?.status !== 1) return false;
+  return String(error.stderr ?? '')
+    .split(/\r?\n/)
+    .some((line) => {
+      const match = line
+        .trim()
+        .match(
+          /^(?:X\s+)?Pull request [\w.-]+\/[\w.-]+#(\d+) is not mergeable: the base branch policy prohibits the merge\.$/i,
+        );
+      return Number(match?.[1]) === number;
+    });
+}
+
+function applyMerge(action, options) {
+  const context = action.mergePolicyContext;
+  const args = ['pr', 'merge', String(action.number), '--squash'];
+  if (context?.headSha) args.push('--match-head-commit', context.headSha);
+  try {
+    gh(args, { dryRun: options.dryRun });
+  } catch (error) {
+    if (
+      !context?.headSha ||
+      !isTerminalMergePolicyRefusal(error, action.number)
+    ) {
+      throw error;
+    }
+
+    // Persist the refusal, never the merge-success state. New failures still
+    // reach the normal reporter. Only the confirmed incident has a known issue.
+    applyAction(context, options);
+    const tracker =
+      process.env.GITHUB_REPOSITORY === 'kostua16/amnezia-control-panel' &&
+      action.number === 1269
+        ? 1305
+        : null;
+    if (!tracker) throw error;
+    options.policyDeferred.add(action.number);
+    const run = process.env.GITHUB_RUN_ID;
+    const runLink = /^\d+$/.test(run ?? '')
+      ? '\n\nhttps://github.com/kostua16/amnezia-control-panel/actions/runs/' +
+        run
+      : '';
+    gh([
+      'issue',
+      'comment',
+      String(tracker),
+      '--body',
+      'Project Manager deferred PR #1269: GitHub refused the merge under the base branch policy. Head: `' +
+        context.headSha +
+        '`.' +
+        runLink,
+    ]);
+    console.warn(
+      'Project Manager: branch policy refused PR #1269; deferred and recorded on #1305.',
+    );
+  }
 }
 
 function applyAction(action, options = {}) {
@@ -3356,13 +3513,8 @@ function applyAction(action, options = {}) {
     return;
   }
 
-  if (action.type === 'review-approved-merge') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
-    return;
-  }
-
-  if (action.type === 'merge-pr') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
+  if (action.type === 'review-approved-merge' || action.type === 'merge-pr') {
+    applyMerge(action, options);
     return;
   }
 
@@ -3372,6 +3524,7 @@ function applyAction(action, options = {}) {
   }
 
   if (action.type === 'upsert-pr-state') {
+    if (options.policyDeferred?.has(action.number)) return;
     upsertPrStateComment(action.number, renderStateBody(action.state), {
       dryRun,
     });
@@ -3383,14 +3536,15 @@ function applyAction(action, options = {}) {
     if (action.alignmentCtx && review) {
       const result = alignmentActionsForDecision(action.alignmentCtx, review);
       for (const sub of result?.actions ?? []) {
-        applyAction(sub, options);
+        applyAction(
+          withMergePolicyContext(sub, action.mergePolicyContext),
+          options,
+        );
       }
       return;
     }
     if (review?.decision === 'merge') {
-      gh(['pr', 'merge', String(action.number), '--squash'], {
-        dryRun,
-      });
+      applyMerge(action, options);
       return;
     }
     console.log(`Project-manager review required for PR #${action.number}.`);
@@ -3472,6 +3626,7 @@ function main() {
       process.env.PM_ALIGNMENT_MODE ?? 'off',
     ),
     now: getArg('--now', null),
+    mergePolicyRevision: process.env.PM_MERGE_POLICY_REVISION ?? '',
   };
 
   if (applyPlanFile) {
@@ -3484,8 +3639,9 @@ function main() {
       if (reviewAction) reviewByPr.set(reviewAction.number, review);
     }
     const issueByTitle = new Map();
+    const policyDeferred = new Set();
     for (const action of plan.actions ?? []) {
-      applyAction(action, { dryRun, issueByTitle, reviewByPr });
+      applyAction(action, { dryRun, issueByTitle, reviewByPr, policyDeferred });
     }
     return;
   }
