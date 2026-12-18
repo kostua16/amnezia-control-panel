@@ -62,7 +62,7 @@ const MAX_FIX_REVIEW_ROUNDS = Number(
 // or lists nothing, fall back to the workflow bot and the repository owner
 // instead of trusting every commenter.
 const normalizeLogin = (login) =>
-  String(login ?? '')
+  (typeof login === 'string' ? login : '')
     .trim()
     .replace(/\[bot\]$/i, '')
     .toLowerCase();

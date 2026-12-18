@@ -2827,3 +2827,54 @@ test('PM-policy-refusal: production policy pins the trusted state authors', () =
   assert.equal(isTrustedStateComment({ user: { login: 'attacker' } }), false);
   assert.equal(isTrustedStateComment({}), false);
 });
+
+test('PM-policy-refusal: unusable trustedStateAuthors falls back to workflow bot and repo owner', () => {
+  const scriptsDir = path.resolve(__dirname, '..');
+  const probe = (policyAuthors, repository) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-authors-'));
+    try {
+      fs.cpSync(scriptsDir, path.join(root, 'scripts'), {
+        recursive: true,
+        filter: (src) => path.basename(src) !== '__tests__',
+      });
+      const projectManager = {};
+      if (policyAuthors !== undefined) {
+        projectManager.trustedStateAuthors = policyAuthors;
+      }
+      fs.writeFileSync(
+        path.join(root, 'policy.json'),
+        JSON.stringify({ projectManager }),
+      );
+      const code = `
+        const m = require(${JSON.stringify(path.join(root, 'scripts', 'project-manager.cjs'))});
+        const ok = (login) => m.isTrustedStateComment({ user: { login } });
+        process.stdout.write(JSON.stringify({
+          owner: ok('kostua16'),
+          bot: ok('github-actions[bot]'),
+          stranger: ok('attacker'),
+        }));
+      `;
+      const result = spawnSync(process.execPath, ['-e', code], {
+        encoding: 'utf8',
+        env: { ...process.env, GITHUB_REPOSITORY: repository },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const fallback = { owner: true, bot: true, stranger: false };
+  assert.deepEqual(probe(undefined, 'kostua16/repo'), fallback);
+  assert.deepEqual(probe([], 'kostua16/repo'), fallback);
+  assert.deepEqual(probe('kostua16', 'kostua16/repo'), fallback);
+  assert.deepEqual(probe(['[bot]', '   ', 7], 'kostua16/repo'), fallback);
+  // Padded entries are trimmed and matched.
+  assert.deepEqual(probe([' KosTua16 '], 'other/repo'), {
+    owner: true,
+    bot: false,
+    stranger: false,
+  });
+  // Unset repository: only the workflow bot is trusted, never everyone.
+  assert.deepEqual(probe([], ''), { owner: false, bot: true, stranger: false });
+});
