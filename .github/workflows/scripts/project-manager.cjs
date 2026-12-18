@@ -3865,6 +3865,7 @@ module.exports = {
   deriveCheckStatusFromRollup,
   detectPrProducingWorkflows,
   findMergePolicyTracker,
+  isTerminalMergePolicyRefusal,
   isTrustedStateComment,
   latestProjectManagerState,
   firstKnownCheckStatus,
