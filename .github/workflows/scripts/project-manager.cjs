@@ -948,11 +948,13 @@ function stalledReadyAction(pr, state, readySince, now) {
       number: pr.number,
       method: 'squash',
       actionKey: 'direct-merge',
+      headSha: pr.headRefOid ?? pr.headSha ?? '',
     });
   } else {
     actions.push({
       type: 'direct-merge-review-required',
       number: pr.number,
+      headSha: pr.headRefOid ?? pr.headSha ?? '',
       actionKey: 'direct-merge-review',
       readySince,
       prompt:
@@ -989,6 +991,7 @@ function manualOnlyAction(pr, state, readySince, now) {
     return {
       type: 'direct-merge-review-required',
       number: pr.number,
+      headSha: pr.headRefOid ?? pr.headSha ?? '',
       actionKey: 'manual-direct-merge-review',
       prompt:
         'Run kos-project-manager read-only PR review before manual-only direct merge.',
@@ -1019,6 +1022,7 @@ function manualOnlyAction(pr, state, readySince, now) {
         number: pr.number,
         method: 'squash',
         actionKey: 'direct-merge',
+        headSha: pr.headRefOid ?? pr.headSha ?? '',
       },
       makeStatePatch(pr, state, 'direct-merge', now, {
         readySince,
@@ -1255,6 +1259,7 @@ function alignmentMergeActions(ctx, review) {
       number: ctx.number,
       method: 'squash',
       actionKey: 'direct-merge',
+      headSha: ctx.headSha,
     },
     alignmentStatePatch(ctx, 'direct-merge', {
       directMergeReview: 'merge',
@@ -1444,6 +1449,7 @@ function alignmentManualOnlyAction(pr, state, readySince, now) {
   return {
     type: 'direct-merge-review-required',
     number: pr.number,
+    headSha: ctx.headSha,
     actionKey: 'alignment-review',
     prompt:
       'Run the kos-project-manager alignment review before closing the manual-only gate.',
@@ -3414,20 +3420,12 @@ function resolveIssueNumberByTitle(title, options = {}) {
   return number;
 }
 
-function upsertPrStateComment(number, body, options = {}) {
-  if (options.dryRun) {
-    gh(['pr', 'comment', String(number), '--body', body], {
-      dryRun: true,
-    });
-    return;
-  }
-
-  const repository = process.env.GITHUB_REPOSITORY;
-  if (!repository) {
-    gh(['pr', 'comment', String(number), '--body', body]);
-    return;
-  }
-
+// Newest trusted comment on an issue or PR whose body satisfies `matches`:
+// the comment, null when there is none, undefined when the lookup itself
+// failed. A failed lookup (false fallback) or a non-array payload (e.g. an API
+// error object parsed from stdout on a non-zero exit) must never read as "no
+// comment yet"; each caller picks its own failure policy.
+function findTrustedComment(repository, number, matches) {
   const commentPages = ghJson(
     [
       'api',
@@ -3438,36 +3436,120 @@ function upsertPrStateComment(number, body, options = {}) {
     // ghJson rethrows on a null fallback; false marks a failed lookup instead.
     false,
   );
-  // A failed lookup (false fallback) or a non-array payload (e.g. an API error
-  // object parsed from stdout on a non-zero exit) must not be read as "no
-  // state comment yet": skip this upsert instead of crashing the apply phase
-  // or posting a duplicate state comment. The next run retries the upsert.
-  const comments = Array.isArray(commentPages) ? commentPages.flat() : null;
-  if (!comments) {
+  if (!Array.isArray(commentPages)) return undefined;
+  // A null or primitive entry means a partial payload: treat it as a failed
+  // lookup rather than crashing or reading as "no comment yet".
+  const comments = commentPages.flat();
+  if (
+    comments.some(
+      (comment) =>
+        !comment || typeof comment !== 'object' || Array.isArray(comment),
+    )
+  ) {
+    return undefined;
+  }
+  return (
+    sortNewest(comments).find(
+      (comment) =>
+        matches(String(comment.body ?? '')) && isTrustedStateComment(comment),
+    ) ?? null
+  );
+}
+
+function patchComment(repository, id, body, options = {}) {
+  gh(
+    [
+      'api',
+      '-X',
+      'PATCH',
+      `repos/${repository}/issues/comments/${id}`,
+      '-f',
+      `body=${body}`,
+    ],
+    { dryRun: options.dryRun },
+  );
+}
+
+function upsertPrStateComment(number, body, options = {}) {
+  const repository = process.env.GITHUB_REPOSITORY;
+  if (options.dryRun || !repository) {
+    gh(['pr', 'comment', String(number), '--body', body], {
+      dryRun: options.dryRun,
+    });
+    return;
+  }
+
+  const existing = findTrustedComment(repository, number, (commentBody) =>
+    commentBody.includes(STATE_MARKER),
+  );
+  // A failed lookup must not post a duplicate state comment: skip this upsert
+  // instead of crashing the apply phase; the next run retries it.
+  if (existing === undefined) {
     console.warn(
       `project-manager: skipping state upsert for PR #${number}; comment lookup returned no pages.`,
     );
     return;
   }
-  const existing = sortNewest(comments).find(
-    (comment) =>
-      String(comment.body ?? '').includes(STATE_MARKER) &&
-      isTrustedStateComment(comment),
-  );
 
   if (existing?.id) {
-    gh([
-      'api',
-      '-X',
-      'PATCH',
-      `repos/${repository}/issues/comments/${existing.id}`,
-      '-f',
-      `body=${body}`,
-    ]);
+    patchComment(repository, existing.id, body, options);
     return;
   }
 
   gh(['pr', 'comment', String(number), '--body', body]);
+}
+
+// One tracker comment per PR and head, refreshed in place on every run that
+// hits the same refusal. A lookup failure posts a new comment: a duplicate is
+// better than a lost notification. A failed PATCH or POST propagates so the
+// refusal is not persisted and the next run retries.
+function upsertMergePolicyRefusalComment(
+  tracker,
+  number,
+  headSha,
+  body,
+  options = {},
+) {
+  const marker = `<!-- pm-merge-policy-refusal pr=${number} head=${headSha} -->`;
+  const fullBody = `${marker}\n${body}`;
+  const repository = process.env.GITHUB_REPOSITORY;
+  const issue = String(tracker.issue);
+  if (options.dryRun || !repository) {
+    gh(['issue', 'comment', issue, '--body', fullBody], {
+      dryRun: options.dryRun,
+    });
+    return;
+  }
+
+  const existing = findTrustedComment(
+    repository,
+    tracker.issue,
+    (commentBody) => commentBody.split(/\r?\n/, 1)[0] === marker,
+  );
+  if (Number.isInteger(existing?.id)) {
+    patchComment(repository, existing.id, fullBody, options);
+    return;
+  }
+  if (existing) {
+    console.warn(
+      `project-manager: tracker comment for PR #${number} on #${issue} has no usable id; posting a new comment.`,
+    );
+  }
+  if (existing === undefined) {
+    console.warn(
+      `project-manager: tracker comment lookup for #${issue} failed; posting a new comment.`,
+    );
+  }
+  gh(['issue', 'comment', issue, '--body', fullBody]);
+}
+
+function isHeadMovedMergeError(error) {
+  if (error?.status !== 1) return false;
+  return String(error.stderr ?? '')
+    .split(/\r?\n/)
+    .some((line) =>
+      /^(?:X\s+)?(?:GraphQL:\s*)?Head branch was modified\b/i.test(line.trim()),
+    );
 }
 
 function isTerminalMergePolicyRefusal(error, number) {
@@ -3513,11 +3595,35 @@ const REFUSAL_SUPERSEDED_ACTIONS = new Set([
 
 function applyMerge(action, options) {
   const context = action.mergePolicyContext;
-  const args = ['pr', 'merge', String(action.number), '--squash'];
-  if (context?.headSha) args.push('--match-head-commit', context.headSha);
+  // Pin every merge to the head that was evaluated, so a push that lands
+  // between planning and applying is never merged unreviewed.
+  const headSha = context?.headSha || action.headSha || '';
+  if (!headSha) {
+    throw new Error(
+      `Project Manager: refusing to merge PR #${action.number} without the evaluated head SHA.`,
+    );
+  }
+  const args = [
+    'pr',
+    'merge',
+    String(action.number),
+    '--squash',
+    '--match-head-commit',
+    headSha,
+  ];
   try {
     gh(args, { dryRun: options.dryRun });
   } catch (error) {
+    if (isHeadMovedMergeError(error)) {
+      // The head changed after it was reviewed; the next run re-evaluates the
+      // PR at its new head instead of failing the whole apply loop.
+      console.warn(
+        `Project Manager: PR #${action.number} head moved before merge; skipping, the next run re-evaluates.`,
+      );
+      // No merge happened, so the merge-flow state patches must not record one.
+      options.policyDeferred?.set(action.number, '');
+      return;
+    }
     if (
       !context?.headSha ||
       !isTerminalMergePolicyRefusal(error, action.number)
@@ -3548,15 +3654,12 @@ function applyMerge(action, options) {
     const runLink = /^\d+$/.test(run ?? '')
       ? `\n\nhttps://github.com/${tracker.repository}/actions/runs/${run}`
       : '';
-    gh(
-      [
-        'issue',
-        'comment',
-        String(tracker.issue),
-        '--body',
-        `Project Manager deferred PR #${action.number}: GitHub refused the merge under the base branch policy. Head: \`${context.headSha}\`.${runLink}`,
-      ],
-      { dryRun: options.dryRun },
+    upsertMergePolicyRefusalComment(
+      tracker,
+      action.number,
+      context.headSha,
+      `Project Manager deferred PR #${action.number}: GitHub refused the merge under the base branch policy. Head: \`${context.headSha}\`.${runLink}`,
+      options,
     );
     // Persist only after the tracker is notified, so a failed comment is
     // retried on the next run instead of being skipped by the refusal state.
@@ -3801,6 +3904,8 @@ module.exports = {
   deriveCheckStatusFromRollup,
   detectPrProducingWorkflows,
   findMergePolicyTracker,
+  isHeadMovedMergeError,
+  isTerminalMergePolicyRefusal,
   isTrustedStateComment,
   latestProjectManagerState,
   firstKnownCheckStatus,

@@ -126,9 +126,9 @@ runs:
         bun-version: ${{ inputs.bun-version }}
 
     - if: inputs.install-uv == 'true'
-      # astral-sh/setup-uv v6 tag pinned to commit SHA (Node.js 24 runtime; v4 triggers
+      # astral-sh/setup-uv pinned to the v6 commit SHA (Node.js 24 runtime; v4 triggers
       # the June-16-2026 Node.js 20 deprecation and the SHA-pin governance check)
-      uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff
+      uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       with:
         version: ${{ inputs.uv-version }}
 

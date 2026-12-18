@@ -49,5 +49,5 @@ Any of these block direct merge (including during a veto window):
 ## Failure behavior
 
 - Invalid review JSON means hold.
-- Merge command failure creates/reuses a workflow issue and `/fix`es it, except a terminal base-branch policy refusal: that is persisted as `merge-policy-refused` state (no further paid review while the merge evidence is unchanged) and, for PRs listed in `policy.json` `projectManager.mergePolicyRefusalTrackers`, recorded as a comment on the tracking issue instead.
-- Do not use `--auto`; direct merge uses squash merge.
+- Merge command failure creates/reuses a workflow issue and `/fix`es it, except, on the manual-only and alignment paths, a terminal base-branch policy refusal: that is persisted as `merge-policy-refused` state (no further paid review while the merge evidence is unchanged) and, for PRs listed in `policy.json` `projectManager.mergePolicyRefusalTrackers`, recorded as a comment on the tracking issue (one comment per PR and head, refreshed in place; a failed tracker lookup posts a new comment instead, so a duplicate is possible) instead.
+- Do not use `--auto`; direct merge uses squash merge, pinned with `--match-head-commit` to the head that was evaluated. A head that moved before the merge (`Head branch was modified`) is skipped and re-evaluated next run, not reported as a failure.

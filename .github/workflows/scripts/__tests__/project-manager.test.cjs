@@ -2334,8 +2334,14 @@ function policyRefusalFixture(t) {
         "const fs = require('node:fs');",
         'const args = process.argv.slice(2);',
         "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
-        "if (args[0] === 'api' && !args.includes('PATCH') && process.env.TEST_FAIL_LOOKUP) { console.error('lookup failed'); process.exit(1); }",
-        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, user: { login: 'kostua16' }, body: '<!-- project-manager-pr-state -->' }]]));",
+        "const isGet = args[0] === 'api' && !args.includes('PATCH');",
+        "const trackerGet = isGet && String(args[1]).includes('/issues/1305/comments');",
+        "const prGet = isGet && String(args[1]).includes('/issues/1269/comments');",
+        "if (isGet && process.env.TEST_FAIL_LOOKUP) { console.error('lookup failed'); process.exit(1); }",
+        "if (trackerGet && process.env.TEST_FAIL_TRACKER_LOOKUP) { console.error('tracker lookup failed'); process.exit(1); }",
+        "if (prGet && process.env.TEST_FAIL_LOOKUP_ONCE && !fs.existsSync(process.env.TEST_FAIL_LOOKUP_ONCE)) { fs.writeFileSync(process.env.TEST_FAIL_LOOKUP_ONCE, '1'); console.error('lookup failed once'); process.exit(1); }",
+        "if (trackerGet) console.log(process.env.TEST_TRACKER_COMMENTS || '[[]]');",
+        "else if (isGet) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, user: { login: 'kostua16' }, body: '<!-- project-manager-pr-state -->' }]]));",
         "if (args[0] === 'api' && args.includes('PATCH') && process.env.TEST_FAIL_PATCH) { console.error('state write failed'); process.exit(1); }",
         "if (args[0] === 'issue' && process.env.TEST_FAIL_ISSUE) { console.error('issue comment failed'); process.exit(1); }",
         "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
@@ -2895,3 +2901,504 @@ test('PM-policy-refusal: unusable trustedStateAuthors falls back to workflow bot
   // Unset repository: only the workflow bot is trusted, never everyone.
   assert.deepEqual(probe([], ''), { owner: false, bot: true, stranger: false });
 });
+
+const MERGE_READY_LABELS = [
+  'ai-review-passed',
+  'security-review-passed',
+  'flow/finalizer-dispatched',
+];
+
+test('PM-merge-pin: every merge-capable action carries the evaluated head', () => {
+  // Stalled workflow-issue path: pre-review and live-verdict shapes.
+  const stalled = (extra) =>
+    decidePrAction(
+      readyPr({
+        labels: MERGE_READY_LABELS,
+        projectManagerState: { headSha: 'abc123', readySince: READY_2H },
+        ...extra,
+      }),
+      { now: NOW },
+    );
+  const review = stalled().actions.find(
+    (action) => action.type === 'direct-merge-review-required',
+  );
+  assert.equal(review.headSha, 'abc123');
+  const merge = stalled({
+    projectManagerReview: { decision: 'merge', reason: 'safe' },
+  }).actions.find((action) => action.type === 'merge-pr');
+  assert.equal(merge.headSha, 'abc123');
+
+  // Manual-only path: review required and merge.
+  const manualLabels = [
+    'ai-review-passed',
+    'security-review-passed',
+    'flow/manual-only',
+    'maintainer-approved',
+  ];
+  const manual = (extra) =>
+    decidePrAction(
+      readyPr({
+        labels: manualLabels,
+        projectManagerState: { headSha: 'abc123', readySince: READY_2H },
+        ...extra,
+      }),
+      { now: NOW },
+    );
+  assert.equal(manual().headSha, 'abc123');
+  assert.equal(
+    manual({
+      projectManagerReview: { decision: 'merge', reason: 'approved' },
+    }).actions.find((action) => action.type === 'merge-pr').headSha,
+    'abc123',
+  );
+
+  // Alignment path: review required and merge after the live verdict.
+  const alignment = decidePrAction(alignmentPr(), ENFORCE);
+  assert.equal(alignment.headSha, 'abc123');
+  const alignmentMerge = alignmentActionsForDecision(alignment.alignmentCtx, {
+    decision: 'merge',
+    reason: 'aligned',
+  }).actions.find((action) => action.type === 'merge-pr');
+  assert.equal(alignmentMerge.headSha, 'abc123');
+});
+
+const pmCli = path.resolve(__dirname, '../project-manager.cjs');
+
+function dryRunApply(t, actions, review, { expectFailure = false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-pin-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const planFile = path.join(dir, 'plan.json');
+  fs.writeFileSync(planFile, JSON.stringify({ actions }));
+  const result = spawnSync(
+    process.execPath,
+    [
+      pmCli,
+      '--apply-plan',
+      planFile,
+      '--dry-run',
+      'true',
+      '--review-json',
+      JSON.stringify(review),
+    ],
+    { encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: '' } },
+  );
+  if (expectFailure) return result;
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+test('PM-merge-pin: apply pins the merge to the head carried by the action', (t) => {
+  const merge = { decision: 'merge', reason: 'safe' };
+  // A merge action without the evaluated head is refused, never run unpinned.
+  const unpinned = dryRunApply(t, [{ type: 'merge-pr', number: 42 }], merge, {
+    expectFailure: true,
+  });
+  assert.notEqual(unpinned.status, 0);
+  assert.match(unpinned.stderr, /without the evaluated head SHA/);
+  assert.doesNotMatch(unpinned.stdout, /gh pr merge/);
+  for (const type of ['merge-pr', 'review-approved-merge']) {
+    assert.match(
+      dryRunApply(t, [{ type, number: 42, headSha: 'abc123' }], merge),
+      /\[dry-run\] gh pr merge 42 --squash --match-head-commit abc123\r?\n/,
+    );
+  }
+  assert.match(
+    dryRunApply(
+      t,
+      [{ type: 'direct-merge-review-required', number: 42, headSha: 'abc123' }],
+      merge,
+    ),
+    /\[dry-run\] gh pr merge 42 --squash --match-head-commit abc123\r?\n/,
+  );
+  // The manual-only refusal context keeps winning over the action head.
+  assert.match(
+    dryRunApply(
+      t,
+      [
+        {
+          type: 'merge-pr',
+          number: 42,
+          headSha: 'old111',
+          mergePolicyContext: { headSha: 'abc123' },
+        },
+      ],
+      merge,
+    ),
+    /--match-head-commit abc123\r?\n/,
+  );
+});
+
+test('PM-merge-pin: a live merge verdict on a stalled non-manual PR merges pinned end to end', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-pin-e2e-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'snapshot.json');
+  const planFile = path.join(dir, 'plan.json');
+  const outputFile = path.join(dir, 'outputs.txt');
+  fs.writeFileSync(outputFile, '');
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({
+      openPullRequests: [
+        readyPr({
+          labels: MERGE_READY_LABELS,
+          projectManagerState: { headSha: 'abc123', readySince: READY_2H },
+        }),
+      ],
+    }),
+  );
+  const env = { ...process.env, GITHUB_REPOSITORY: '' };
+  const planned = spawnSync(
+    process.execPath,
+    [
+      pmCli,
+      '--state-file',
+      stateFile,
+      '--route',
+      'prs',
+      '--now',
+      NOW,
+      '--plan-file',
+      planFile,
+      '--github-output',
+      outputFile,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(planned.status, 0, planned.stderr);
+  const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+  assert.ok(
+    plan.actions.some(
+      (action) =>
+        action.type === 'direct-merge-review-required' &&
+        action.headSha === 'abc123',
+    ),
+  );
+  const applied = spawnSync(
+    process.execPath,
+    [
+      pmCli,
+      '--apply-plan',
+      planFile,
+      '--dry-run',
+      'true',
+      '--review-json',
+      JSON.stringify({ decision: 'merge', reason: 'safe' }),
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.match(
+    applied.stdout,
+    /\[dry-run\] gh pr merge 42 --squash --match-head-commit abc123\r?\n/,
+  );
+});
+
+test(
+  'PM-merge-pin: a head that moved before the merge is skipped, not reported or recorded as a refusal',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(
+      'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)',
+      {
+        type: 'dispatch-workflow',
+        workflow: 'pr-finalizer.yml',
+        ref: 'main',
+        inputs: { pr_number: '73' },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /head moved before merge/);
+    assert.ok(
+      result.calls.some(
+        (args) =>
+          args.join(' ') ===
+          'pr merge 1269 --squash --match-head-commit abc123',
+      ),
+    );
+    // The queue continues past the skipped merge.
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 2).join(' ') === 'workflow run',
+      ),
+    );
+    assert.ok(
+      !result.calls.some((args) => args.join(' ').startsWith('issue comment')),
+    );
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('Last action: merge-policy-refused')),
+    );
+    // No merge happened, so no merge-flow state may claim one.
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: direct-merge')),
+    );
+  },
+);
+
+const trackerMarker = '<!-- pm-merge-policy-refusal pr=1269 head=abc123 -->';
+const trackerRunUrl =
+  'https://github.com/kostua16/amnezia-control-panel/actions/runs/50252684685';
+
+function trackerComments(...comments) {
+  return JSON.stringify([
+    comments.map((comment) => ({
+      user: { login: 'kostua16' },
+      created_at: '2026-07-01T09:00:00Z',
+      ...comment,
+    })),
+  ]);
+}
+
+function trackerCalls(calls) {
+  return {
+    posts: calls.filter(
+      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+    ),
+    patches: calls.filter(
+      (args) =>
+        args.includes('PATCH') &&
+        args.some((arg) => arg.includes('/issues/comments/9001')),
+    ),
+  };
+}
+
+function assertRefusalPersisted(calls, expected) {
+  assert.equal(
+    calls
+      .flat()
+      .some((arg) => arg.includes('- Last action: merge-policy-refused')),
+    expected,
+  );
+}
+
+test(
+  'PM-tracker-comment: a new refusal posts one comment led by the PR+head marker',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const first = apply(exactPolicyRefusal);
+    assert.equal(first.status, 0, first.stderr);
+    assertRefusalPersisted(first.calls, true);
+    const { posts, patches } = trackerCalls(first.calls);
+    assert.equal(patches.length, 0);
+    assert.equal(posts.length, 1);
+    const body = posts[0][posts[0].indexOf('--body') + 1];
+    assert.equal(body.split('\n')[0], trackerMarker);
+    assert.match(body, /deferred PR #1269:/);
+    assert.ok(body.endsWith(trackerRunUrl));
+  },
+);
+
+test(
+  'PM-tracker-comment: the same PR+head refreshes the existing comment in place',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_TRACKER_COMMENTS: trackerComments({
+        id: 9001,
+        body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
+      }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(posts.length, 0);
+    assert.equal(patches.length, 1);
+    const body = patches[0].find((arg) => arg.startsWith('body='));
+    assert.ok(body.startsWith(`body=${trackerMarker}\n`));
+    assert.ok(body.endsWith(trackerRunUrl));
+    assertRefusalPersisted(result.calls, true);
+  },
+);
+
+test(
+  'PM-tracker-comment: finds the marker comment when it is older and only on a later page',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const base = { user: { login: 'kostua16' } };
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_TRACKER_COMMENTS: JSON.stringify([
+        [
+          {
+            ...base,
+            id: 9002,
+            created_at: '2026-07-02T09:00:00Z',
+            body: 'unrelated newer comment',
+          },
+          {
+            ...base,
+            id: 9003,
+            created_at: '2026-07-03T09:00:00Z',
+            body: 'another unrelated newer comment',
+          },
+        ],
+        [
+          {
+            ...base,
+            id: 9001,
+            created_at: '2026-07-01T09:00:00Z',
+            body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
+          },
+        ],
+      ]),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(posts.length, 0);
+    assert.equal(patches.length, 1);
+    assert.ok(patches[0].some((arg) => arg.includes('comments/9001')));
+  },
+);
+
+test(
+  'PM-tracker-comment: a malformed comment entry counts as a failed lookup, not as no comment',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_TRACKER_COMMENTS: JSON.stringify([[null]]),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /lookup for #\d+ failed/);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(patches.length, 0);
+    assert.equal(posts.length, 1);
+    assertRefusalPersisted(result.calls, true);
+  },
+);
+
+test(
+  'PM-tracker-comment: forged, quoted, other-PR and other-head markers never match',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const body = `${trackerMarker}\nProject Manager deferred PR #1269`;
+    const cases = {
+      'untrusted author': { id: 9001, user: { login: 'attacker' }, body },
+      'marker quoted below the first line': {
+        id: 9001,
+        body: `> quoting a report\n${body}`,
+      },
+      'another PR on the same issue': {
+        id: 9001,
+        body: body.replace('pr=1269', 'pr=1270'),
+      },
+      'an earlier head of the same PR': {
+        id: 9001,
+        body: body.replace('head=abc123', 'head=old000'),
+      },
+    };
+    for (const [name, comment] of Object.entries(cases)) {
+      const result = apply(exactPolicyRefusal, undefined, {
+        TEST_TRACKER_COMMENTS: trackerComments(comment),
+      });
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+      const { posts, patches } = trackerCalls(result.calls);
+      assert.equal(patches.length, 0, name);
+      assert.equal(posts.length, 1, name);
+    }
+  },
+);
+
+test(
+  'PM-tracker-comment: a failed tracker lookup posts a new comment rather than losing the notice',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_TRACKER_LOOKUP: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(patches.length, 0);
+    assert.equal(posts.length, 1);
+    assertRefusalPersisted(result.calls, true);
+  },
+);
+
+test(
+  'PM-tracker-comment: a failed refresh propagates and leaves the refusal unpersisted for retry',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_PATCH: '1',
+      TEST_TRACKER_COMMENTS: trackerComments({
+        id: 9001,
+        body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
+      }),
+    });
+    assert.notEqual(result.status, 0);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(patches.length, 1);
+    assert.equal(posts.length, 0);
+    assertRefusalPersisted(result.calls, false);
+  },
+);
+
+test(
+  'PM-policy-refusal: a one-shot lookup failure skips the refusal write but later writes still carry the fingerprint',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const onceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-once-'));
+    t.after(() => fs.rmSync(onceDir, { recursive: true, force: true }));
+    const result = apply(
+      exactPolicyRefusal,
+      {
+        type: 'upsert-pr-state',
+        number: 1269,
+        state: { lastAction: 'duplicate-flag', duplicateFlaggedAt: NOW },
+      },
+      { TEST_FAIL_LOOKUP_ONCE: path.join(onceDir, 'failed-once') },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(
+      result.stderr,
+      /skipping state upsert for PR #1269; comment lookup returned no pages/,
+    );
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+      ),
+    );
+    const writes = result.calls
+      .flat()
+      .filter(
+        (arg) =>
+          arg.startsWith('body=') &&
+          arg.includes('<!-- project-manager-pr-state -->'),
+      );
+    // The refusal write was skipped, and the deferral still suppresses the
+    // merge-success patch that would otherwise persist `merge` for this head.
+    assert.ok(
+      !writes.some((arg) =>
+        arg.includes('- Last action: merge-policy-refused'),
+      ),
+    );
+    assert.ok(
+      !writes.some((arg) => arg.includes('- Last action: direct-merge')),
+    );
+    assert.ok(
+      !writes.some((arg) => arg.includes('- Direct merge review: merge')),
+    );
+    // A later unrelated write (lookup succeeds again) carries the fingerprint.
+    assert.equal(writes.length, 1);
+    assert.match(writes[0], /- Last action: duplicate-flag/);
+    assert.match(writes[0], /- Merge policy refusal: [a-f0-9]{64}/);
+  },
+);
