@@ -3539,7 +3539,7 @@ function applyMerge(action, options) {
         applyAction(context, options);
       } catch (persistError) {
         console.warn(
-          `Project Manager: could not persist the merge-policy refusal for PR #${action.number}: ${persistError.message}`,
+          `Project Manager: could not persist the merge-policy refusal for PR #${action.number}: ${persistError instanceof Error ? persistError.message : String(persistError)}`,
         );
       }
       throw error;
