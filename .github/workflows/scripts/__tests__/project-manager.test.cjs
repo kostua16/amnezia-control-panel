@@ -2,6 +2,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
 
 const {
   PR_PRODUCER_REGISTRY,
@@ -11,9 +14,13 @@ const {
   classifyPrForAlignment,
   creationTimeAutomationNeedsReview,
   decidePrAction,
+  findMergePolicyTracker,
+  isTrustedStateComment,
+  latestProjectManagerState,
   deriveCheckStatusFromPrChecks,
   deriveCheckStatusFromRollup,
   firstKnownCheckStatus,
+  mergePolicyFingerprint,
   detectPrProducingWorkflows,
   duplicateAutomationPrActions,
   parseFixReviewSummaryComment,
@@ -2302,4 +2309,589 @@ test('PM65b: CI job failures do not trigger the policy rerun lane', () => {
     { now: NOW, workflowRuns: [] },
   );
   assert.equal(action?.actionKey, 'fix');
+});
+
+function policyRefusalFixture(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-policy-test-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const cli = path.resolve(__dirname, '../project-manager.cjs');
+  const callsFile = path.join(cwd, 'calls.jsonl');
+  const stateFile = path.join(cwd, 'snapshot.json');
+  const planFile = path.join(cwd, 'plan.json');
+  const outputFile = path.join(cwd, 'outputs.txt');
+  const candidate = readyPr({
+    number: 1269,
+    labels: ['flow/manual-only', 'ai-review-passed', 'security-review-passed'],
+    files: [{ path: 'docs/example.md' }],
+    projectManagerState: { headSha: 'abc123', readySince: READY_9H },
+  });
+  fs.writeFileSync(
+    path.join(cwd, 'gh'),
+    '#!' +
+      process.execPath +
+      '\n' +
+      [
+        "const fs = require('node:fs');",
+        'const args = process.argv.slice(2);',
+        "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
+        "if (args[0] === 'api' && !args.includes('PATCH') && process.env.TEST_FAIL_LOOKUP) { console.error('lookup failed'); process.exit(1); }",
+        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, user: { login: 'kostua16' }, body: '<!-- project-manager-pr-state -->' }]]));",
+        "if (args[0] === 'api' && args.includes('PATCH') && process.env.TEST_FAIL_PATCH) { console.error('state write failed'); process.exit(1); }",
+        "if (args[0] === 'issue' && process.env.TEST_FAIL_ISSUE) { console.error('issue comment failed'); process.exit(1); }",
+        "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
+      ].join('\n'),
+    { mode: 0o755 },
+  );
+  function run(args, extra = {}) {
+    return spawnSync(process.execPath, [cli, ...args], {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: cwd + path.delimiter + process.env.PATH,
+        GH_TOKEN: '',
+        GITHUB_TOKEN: '',
+        GITHUB_REPOSITORY: 'kostua16/amnezia-control-panel',
+        GITHUB_RUN_ID: '50252684685',
+        PM_MERGE_POLICY_REVISION: '',
+        TEST_CALLS: callsFile,
+        ...extra,
+      },
+    });
+  }
+  function plan(prs, extra) {
+    fs.writeFileSync(stateFile, JSON.stringify({ openPullRequests: prs }));
+    fs.writeFileSync(outputFile, '');
+    const result = run(
+      [
+        '--state-file',
+        stateFile,
+        '--route',
+        'prs',
+        '--alignment-mode',
+        'enforce',
+        '--now',
+        NOW,
+        '--plan-file',
+        planFile,
+        '--github-output',
+        outputFile,
+      ],
+      extra,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return fs.readFileSync(outputFile, 'utf8');
+  }
+  function apply(message, extraAction, env = {}) {
+    if (extraAction) {
+      const planned = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+      planned.actions.push(extraAction);
+      fs.writeFileSync(planFile, JSON.stringify(planned));
+    }
+    fs.writeFileSync(callsFile, '');
+    const result = run(
+      [
+        '--apply-plan',
+        planFile,
+        '--dry-run',
+        'false',
+        '--review-json',
+        JSON.stringify({
+          decision: 'merge',
+          reason: 'valid review after an earlier recovered warning',
+        }),
+      ],
+      { TEST_REFUSAL: message, ...env },
+    );
+    const calls = fs
+      .readFileSync(callsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map(JSON.parse);
+    return { ...result, calls };
+  }
+  return { candidate, plan, apply };
+}
+
+const exactPolicyRefusal =
+  'X Pull request kostua16/amnezia-control-panel#1269 is not mergeable: the base branch policy prohibits the merge.';
+
+// The extensionless `gh` shim resolves through its POSIX shebang; Windows
+// CreateProcess cannot run it (and PATH lookup would fall back to the real
+// gh), so the subprocess-backed tests are skipped on non-POSIX hosts.
+const skipNonPosix = process.platform === 'win32';
+
+test(
+  'PM-policy-refusal: persist known refusal, continue the queue, skip unchanged paid review',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    assert.match(plan([candidate]), /review_pr_number=1269/);
+    const result = apply(exactPolicyRefusal, {
+      type: 'dispatch-workflow',
+      workflow: 'pr-finalizer.yml',
+      ref: 'main',
+      inputs: { pr_number: '73' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(
+      result.calls.some(
+        (args) =>
+          args.join(' ') ===
+          'pr merge 1269 --squash --match-head-commit abc123',
+      ),
+    );
+    const trackerComment = result.calls.find(
+      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+    );
+    assert.ok(trackerComment);
+    const trackerBody = trackerComment[trackerComment.indexOf('--body') + 1];
+    assert.match(trackerBody, /deferred PR #1269:/);
+    assert.match(trackerBody, /Head: `abc123`/);
+    assert.ok(
+      trackerBody.endsWith(
+        'https://github.com/kostua16/amnezia-control-panel/actions/runs/50252684685',
+      ),
+    );
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 2).join(' ') === 'workflow run',
+      ),
+    );
+    assert.ok(
+      !result.calls.some((args) =>
+        ['issue create', 'workflow run triage.yml'].some((prefix) =>
+          args.join(' ').startsWith(prefix),
+        ),
+      ),
+    );
+    const patches = result.calls.flatMap((args) =>
+      args.filter(
+        (arg) =>
+          arg.startsWith('body=') &&
+          arg.includes('<!-- project-manager-pr-state -->'),
+      ),
+    );
+    const refusalBody = patches.find((arg) =>
+      arg.includes('- Last action: merge-policy-refused'),
+    );
+    const state = parseStateComment(refusalBody);
+    assert.match(state.mergePolicyRefusal, /^[a-f0-9]{64}$/);
+    assert.equal(state.directMergeReview, 'not-run');
+    assert.ok(
+      !patches.some((arg) => arg.includes('- Direct merge review: merge')),
+    );
+
+    const unchanged = {
+      ...candidate,
+      projectManagerState: state,
+      updatedAt: '2026-07-01T10:16:00.000Z',
+      comments: [{ body: 'unrelated new comment' }],
+      labels: [...candidate.labels].reverse(),
+    };
+    assert.match(plan([unchanged]), /review_required=false/);
+    assert.match(
+      plan([unchanged, { ...candidate, number: 1270 }]),
+      /review_pr_number=1270/,
+    );
+    assert.match(
+      plan([{ ...unchanged, headRefOid: 'def456' }]),
+      /review_pr_number=1269/,
+    );
+    assert.match(
+      plan([{ ...unchanged, mergeStateStatus: 'CLEAN' }]),
+      /review_pr_number=1269/,
+    );
+    assert.match(
+      plan([
+        {
+          ...unchanged,
+          reviews: [
+            {
+              state: 'APPROVED',
+              authorAssociation: 'OWNER',
+              submittedAt: NOW,
+              commit: { oid: 'abc123' },
+            },
+          ],
+        },
+      ]),
+      /review_pr_number=1269/,
+    );
+    assert.match(
+      plan([unchanged], { PM_MERGE_POLICY_REVISION: '2' }),
+      /review_pr_number=1269/,
+    );
+  },
+);
+
+test(
+  'PM-policy-refusal: other terminal errors stay failures for the ordinary reporter',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    for (const error of [
+      'HTTP 503',
+      exactPolicyRefusal.replace('#1269', '#1270'),
+    ]) {
+      const result = apply(error);
+      assert.notEqual(result.status, 0);
+      assert.ok(
+        !result.calls.some((args) =>
+          args.join(' ').startsWith('issue comment'),
+        ),
+      );
+      assert.ok(
+        !result.calls
+          .flat()
+          .some((arg) => arg.includes('Last action: merge-policy-refused')),
+      );
+    }
+  },
+);
+
+test('PM-policy-refusal: tracker lookup is exact on repository and PR number', () => {
+  const trackers = [{ repository: 'o/r', pr: 7, issue: 70 }];
+  assert.equal(findMergePolicyTracker('o/r', 7, trackers).issue, 70);
+  assert.equal(findMergePolicyTracker('o/other', 7, trackers), null);
+  assert.equal(findMergePolicyTracker('o/r', 8, trackers), null);
+  assert.equal(findMergePolicyTracker(undefined, 7, trackers), null);
+  assert.equal(findMergePolicyTracker('o/r', 7, []), null);
+  assert.equal(findMergePolicyTracker('o/r', 7, null), null);
+});
+
+test('PM-policy-refusal: malformed tracker entries are ignored', () => {
+  for (const entry of [
+    null,
+    {},
+    { repository: 'o/r', pr: '7', issue: 70 },
+    { repository: 'o/r', pr: 7, issue: '70' },
+    { repository: 'o/r', pr: 7, issue: 0 },
+    { repository: 'o/r', pr: 7 },
+  ]) {
+    assert.equal(findMergePolicyTracker('o/r', 7, [entry]), null);
+  }
+  assert.equal(findMergePolicyTracker('o/r', 7, 'not-an-array'), null);
+});
+
+test('PM-policy-refusal: policy.json lists the confirmed #1269 incident', () => {
+  const policy = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, '../../policy.json'), 'utf8'),
+  );
+  const trackers = policy.projectManager.mergePolicyRefusalTrackers;
+  assert.ok(Array.isArray(trackers));
+  assert.deepEqual(
+    findMergePolicyTracker('kostua16/amnezia-control-panel', 1269, trackers),
+    { repository: 'kostua16/amnezia-control-panel', pr: 1269, issue: 1305 },
+  );
+});
+
+test(
+  'PM-policy-refusal: refusal outside a configured tracker persists state but is still reported',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    for (const env of [
+      { GITHUB_REPOSITORY: 'someone-else/amnezia-control-panel' },
+      { GITHUB_REPOSITORY: '' },
+    ]) {
+      const result = apply(exactPolicyRefusal, undefined, env);
+      assert.notEqual(result.status, 0);
+      assert.ok(
+        !result.calls.some((args) =>
+          args.join(' ').startsWith('issue comment'),
+        ),
+      );
+      assert.ok(
+        result.calls
+          .flat()
+          .some((arg) => arg.includes('- Last action: merge-policy-refused')),
+      );
+    }
+  },
+);
+
+test(
+  'PM-policy-refusal: failed state write outside a tracker still reports the policy refusal',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      GITHUB_REPOSITORY: 'someone-else/amnezia-control-panel',
+      TEST_FAIL_PATCH: '1',
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /base branch policy prohibits the merge/);
+    assert.match(result.stderr, /could not persist the merge-policy refusal/);
+  },
+);
+
+test(
+  'PM-policy-refusal: failed tracker comment leaves the refusal unpersisted so it is retried',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_ISSUE: '1',
+    });
+    assert.notEqual(result.status, 0);
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+      ),
+    );
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: merge-policy-refused')),
+    );
+  },
+);
+
+test('PM-policy-refusal: fingerprint changes with alignment mode and merge evidence', () => {
+  const pr = readyPr({
+    number: 1269,
+    labels: ['flow/manual-only'],
+    files: [{ path: 'docs/example.md' }],
+    projectManagerState: { headSha: 'abc123', readySince: READY_9H },
+  });
+  const base = mergePolicyFingerprint(pr, '', 'enforce');
+  assert.match(base, /^[a-f0-9]{64}$/);
+  assert.equal(mergePolicyFingerprint(pr, '', 'enforce'), base);
+  assert.notEqual(mergePolicyFingerprint(pr, '', 'off'), base);
+  assert.notEqual(mergePolicyFingerprint(pr, '2', 'enforce'), base);
+});
+
+test('PM-policy-refusal: changed merge evidence clears the stored refusal on the next patch', () => {
+  const candidate = readyPr({
+    number: 1269,
+    labels: ['flow/manual-only', 'ai-review-passed', 'security-review-passed'],
+    files: [{ path: 'docs/example.md' }],
+    projectManagerState: { headSha: 'abc123', readySince: READY_9H },
+  });
+  const options = { now: NOW, alignmentMode: 'off', mergePolicyRevision: '' };
+  const refused = {
+    ...candidate,
+    projectManagerState: {
+      ...candidate.projectManagerState,
+      mergePolicyRefusal: mergePolicyFingerprint(candidate, '', 'off'),
+    },
+  };
+  const decision = decidePrAction(
+    { ...refused, mergeStateStatus: 'CLEAN' },
+    options,
+  );
+  assert.equal(decision?.type, 'direct-merge-review-required');
+  assert.equal(decision.statePatch.state.lastAction, 'direct-merge');
+  assert.equal(decision.statePatch.state.mergePolicyRefusal, '');
+});
+
+test(
+  'PM-policy-refusal: deferral skips only the merge-success patch, later state writes apply',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, {
+      type: 'upsert-pr-state',
+      number: 1269,
+      state: { lastAction: 'duplicate-flag', duplicateFlaggedAt: NOW },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: direct-merge')),
+    );
+    assert.ok(
+      result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: duplicate-flag')),
+    );
+  },
+);
+
+test(
+  'PM-policy-refusal: malformed comment lookup skips the state upsert without crashing',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_API_OBJECT: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+      ),
+    );
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('<!-- project-manager-pr-state -->')),
+    );
+  },
+);
+
+test(
+  'PM-policy-refusal: later merge-flow state patches never overwrite the persisted refusal',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, {
+      type: 'upsert-pr-state',
+      number: 1269,
+      state: { lastAction: 'alignment-review' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const writes = result.calls
+      .flat()
+      .filter(
+        (arg) =>
+          arg.startsWith('body=') &&
+          arg.includes('<!-- project-manager-pr-state -->'),
+      );
+    assert.ok(writes.length > 0);
+    assert.ok(
+      writes.every((arg) => arg.includes('- Merge policy refusal: ')),
+      'every state write after the refusal keeps the fingerprint',
+    );
+    assert.ok(
+      !writes.some((arg) => arg.includes('- Last action: alignment-review')),
+    );
+    assert.ok(
+      writes[writes.length - 1].includes('- Last action: merge-policy-refused'),
+    );
+  },
+);
+
+test(
+  'PM-policy-refusal: a failed comment lookup skips the state upsert instead of duplicating it',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_LOOKUP: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!result.calls.some((args) => args.includes('PATCH')));
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('<!-- project-manager-pr-state -->')),
+    );
+  },
+);
+
+test('PM-policy-refusal: only trusted authors may carry project-manager state', () => {
+  const trusted = ['kostua16', 'github-actions'];
+  const mine = { user: { login: 'kostua16' } };
+  const bot = { user: { login: 'github-actions[bot]' } };
+  const cliBot = { author: { login: 'github-actions' } };
+  const stranger = { user: { login: 'attacker' } };
+  assert.equal(isTrustedStateComment(mine, trusted), true);
+  assert.equal(isTrustedStateComment(bot, trusted), true);
+  assert.equal(isTrustedStateComment(cliBot, trusted), true);
+  assert.equal(isTrustedStateComment(stranger, trusted), false);
+  assert.equal(isTrustedStateComment({}, trusted), false);
+  // An empty or missing list fails closed instead of trusting everyone.
+  assert.equal(isTrustedStateComment(mine, []), false);
+  assert.equal(isTrustedStateComment(stranger, []), false);
+});
+
+test('PM-policy-refusal: a newer forged state comment is ignored', () => {
+  const body = (head, extra = '') =>
+    ['<!-- project-manager-pr-state -->', `- Head SHA: ${head}`, extra]
+      .filter(Boolean)
+      .join('\n');
+  const real = {
+    user: { login: 'kostua16' },
+    createdAt: '2026-12-18T10:00:00Z',
+    body: body('real-head'),
+  };
+  const forged = {
+    user: { login: 'attacker' },
+    createdAt: '2026-12-18T11:00:00Z',
+    body: body('forged-head', '- Merge policy refusal: ' + 'a'.repeat(64)),
+  };
+  const state = latestProjectManagerState([real, forged]);
+  assert.equal(state.headSha, 'real-head');
+  assert.equal(state.mergePolicyRefusal, '');
+});
+
+test('PM-policy-refusal: production policy pins the trusted state authors', () => {
+  const policy = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, '../../policy.json'), 'utf8'),
+  );
+  const authors = policy.projectManager.trustedStateAuthors;
+  assert.ok(Array.isArray(authors) && authors.length > 0);
+  assert.ok(authors.includes('kostua16'));
+  assert.ok(authors.includes('github-actions'));
+  // The module default (no explicit list argument) is built from that policy.
+  assert.equal(isTrustedStateComment({ user: { login: 'kostua16' } }), true);
+  assert.equal(
+    isTrustedStateComment({ user: { login: 'github-actions[bot]' } }),
+    true,
+  );
+  assert.equal(isTrustedStateComment({ user: { login: 'attacker' } }), false);
+  assert.equal(isTrustedStateComment({}), false);
+});
+
+test('PM-policy-refusal: unusable trustedStateAuthors falls back to workflow bot and repo owner', () => {
+  const scriptsDir = path.resolve(__dirname, '..');
+  const probe = (policyAuthors, repository) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-authors-'));
+    try {
+      fs.cpSync(scriptsDir, path.join(root, 'scripts'), {
+        recursive: true,
+        filter: (src) => path.basename(src) !== '__tests__',
+      });
+      const projectManager = {};
+      if (policyAuthors !== undefined) {
+        projectManager.trustedStateAuthors = policyAuthors;
+      }
+      fs.writeFileSync(
+        path.join(root, 'policy.json'),
+        JSON.stringify({ projectManager }),
+      );
+      const code = `
+        const m = require(${JSON.stringify(path.join(root, 'scripts', 'project-manager.cjs'))});
+        const ok = (login) => m.isTrustedStateComment({ user: { login } });
+        process.stdout.write(JSON.stringify({
+          owner: ok('kostua16'),
+          bot: ok('github-actions[bot]'),
+          stranger: ok('attacker'),
+        }));
+      `;
+      const result = spawnSync(process.execPath, ['-e', code], {
+        encoding: 'utf8',
+        env: { ...process.env, GITHUB_REPOSITORY: repository },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const fallback = { owner: true, bot: true, stranger: false };
+  assert.deepEqual(probe(undefined, 'kostua16/repo'), fallback);
+  assert.deepEqual(probe([], 'kostua16/repo'), fallback);
+  assert.deepEqual(probe('kostua16', 'kostua16/repo'), fallback);
+  assert.deepEqual(probe(['[bot]', '   ', 7], 'kostua16/repo'), fallback);
+  // Padded entries are trimmed and matched.
+  assert.deepEqual(probe([' KosTua16 '], 'other/repo'), {
+    owner: true,
+    bot: false,
+    stranger: false,
+  });
+  // Unset repository: only the workflow bot is trusted, never everyone.
+  assert.deepEqual(probe([], ''), { owner: false, bot: true, stranger: false });
 });

@@ -2,6 +2,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 
 const { execFileSync } = require('child_process');
+const { createHash } = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 const { isTrackingIssue } = require('./lib/tracking-issue.cjs');
@@ -55,6 +56,36 @@ const MAX_ALIGNMENT_FIX_ROUNDS = Number(
 const MAX_FIX_REVIEW_ROUNDS = Number(
   PM_ALIGNMENT_POLICY.maxFixReviewRounds ?? 3,
 );
+// Only comments from these logins may carry project-manager state. "[bot]"
+// suffixes and case are ignored because REST and gh pr view spell the same bot
+// differently. The list fails closed: when policy.json is missing, unparseable
+// or lists nothing, fall back to the workflow bot and the repository owner
+// instead of trusting every commenter.
+const normalizeLogin = (login) =>
+  (typeof login === 'string' ? login : '')
+    .trim()
+    .replace(/\[bot\]$/i, '')
+    .toLowerCase();
+// Normalize before deciding whether the policy list is usable, so entries
+// such as "[bot]" cannot leave an empty list without the fallback.
+const configuredStateAuthors = (
+  Array.isArray(PM_ALIGNMENT_POLICY.trustedStateAuthors)
+    ? PM_ALIGNMENT_POLICY.trustedStateAuthors
+    : []
+)
+  .map(normalizeLogin)
+  .filter(Boolean);
+const TRUSTED_STATE_AUTHORS =
+  configuredStateAuthors.length > 0
+    ? configuredStateAuthors
+    : [
+        'github-actions',
+        String(process.env.GITHUB_REPOSITORY ?? '').split('/')[0],
+      ]
+        .map(normalizeLogin)
+        .filter(Boolean);
+const MERGE_POLICY_REFUSAL_TRACKERS =
+  PM_ALIGNMENT_POLICY.mergePolicyRefusalTrackers ?? [];
 const PROTECTED_MERGE_AUTHORITY_PATHS =
   PM_ALIGNMENT_POLICY.protectedMergeAuthorityPaths ?? [
     '.github/workflows/project-manager.yml',
@@ -343,6 +374,7 @@ function normalizeState(pr) {
 
   return {
     headSha,
+    mergePolicyRefusal: raw.mergePolicyRefusal ?? '',
     readySince: raw.readySince ?? raw.ready_since ?? '',
     lastAction: raw.lastAction ?? raw.last_action ?? '',
     lastActionAt: raw.lastActionAt ?? raw.last_action_at ?? '',
@@ -813,6 +845,7 @@ function makeStatePatch(pr, state, actionKey, now, extra = {}) {
       readySince: extra.readySince ?? state.readySince,
       lastAction: actionKey,
       lastActionAt: now,
+      mergePolicyRefusal: extra.mergePolicyRefusal ?? state.mergePolicyRefusal,
       directMergeReview:
         extra.directMergeReview ?? state.directMergeReview ?? 'not-run',
       directMergeReviewAt:
@@ -1731,12 +1764,91 @@ function duplicateAutomationPrActions(prs, now) {
   return actions;
 }
 
+// Do not hash the PR's updatedAt, run ID, or comments: the manager itself
+// changes those on a refusal. Only reconsider on meaningful merge evidence.
+function mergePolicyFingerprint(pr, revision = '', alignmentMode = '') {
+  const head = pr.headRefOid ?? pr.headSha;
+  if (!head) return '';
+  const checks = checkStatus(pr);
+  const reviews = (pr.reviews ?? [])
+    .filter((review) =>
+      ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(
+        String(review.state ?? '').toUpperCase(),
+      ),
+    )
+    .map((review) =>
+      JSON.stringify([
+        review.id ?? review.databaseId ?? '',
+        review.author?.login ?? review.user?.login ?? '',
+        review.state,
+        review.commit_id ?? review.commitId ?? review.commit?.oid ?? '',
+        review.submittedAt ?? review.submitted_at ?? '',
+      ]),
+    )
+    .sort();
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        head,
+        pr.baseRefName ?? '',
+        pr.mergeable ?? '',
+        pr.mergeStateStatus ?? '',
+        normalizeLabels(pr.labels).sort(),
+        checks.status,
+        [...(checks.failing ?? checks.failed ?? [])].sort(),
+        [...(checks.pending ?? [])].sort(),
+        [...(checks.missing ?? [])].sort(),
+        reviews,
+        revision,
+        alignmentMode,
+      ]),
+    )
+    .digest('hex');
+}
+
+function withMergePolicyContext(action, context) {
+  if (!action || !context) return action;
+  if (action.type === 'compound') {
+    return {
+      ...action,
+      actions: action.actions.map((child) =>
+        withMergePolicyContext(child, context),
+      ),
+    };
+  }
+  if (
+    action.type === 'merge-pr' ||
+    action.type === 'direct-merge-review-required'
+  ) {
+    return { ...action, mergePolicyContext: context };
+  }
+  return action;
+}
+
 function decidePrAction(pr, options = {}) {
   const now = options.now ?? DEFAULT_NOW;
   const alignmentEnforced = alignmentModeOf(options) === 'enforce';
   if (!isOpenPr(pr)) return null;
   const state = normalizeState(pr);
   const readySince = readySinceFor(pr, state, now);
+  const policyFingerprint = isManualOnly(pr)
+    ? mergePolicyFingerprint(
+        pr,
+        options.mergePolicyRevision,
+        alignmentModeOf(options),
+      )
+    : '';
+  // A stored refusal only describes the merge evidence it fingerprinted.
+  // Once the evidence differs, drop it so the next persisted state patch
+  // clears the stale fingerprint instead of carrying it forward (where it
+  // would re-suppress the PR if the evidence ever reverts to the refused
+  // state without a fresh refusal).
+  if (
+    state.mergePolicyRefusal &&
+    state.mergePolicyRefusal !== policyFingerprint
+  ) {
+    state.mergePolicyRefusal = '';
+  }
   const withReadyState =
     readySince !== state.readySince
       ? makeStatePatch(pr, state, 'ready', now, { readySince })
@@ -1986,10 +2098,24 @@ function decidePrAction(pr, options = {}) {
     if (stalled) return stalled;
   }
 
+  if (policyFingerprint && state.mergePolicyRefusal === policyFingerprint) {
+    return withReadyState;
+  }
   const manual = alignmentEnforced
     ? alignmentManualOnlyAction(pr, state, readySince, now)
     : manualOnlyAction(pr, state, readySince, now);
-  if (manual) return manual;
+  if (manual) {
+    const refusal = policyFingerprint
+      ? makeStatePatch(pr, state, 'merge-policy-refused', now, {
+          readySince,
+          mergePolicyRefusal: policyFingerprint,
+          directMergeReview: 'not-run',
+          directMergeReviewAt: '',
+          alignmentVetoExpiresAt: '',
+        })
+      : null;
+    return withMergePolicyContext(manual, refusal);
+  }
 
   const blockedClock = blockedClockPatch(pr, state, readySince, now);
   if (blockedClock) return blockedClock;
@@ -2012,7 +2138,7 @@ function selectRoute(snapshot, options = {}) {
   return 'low-load';
 }
 
-function noActionReason(pr, decision, state, now) {
+function noActionReason(pr, decision, state, now, options = {}) {
   if (decision?.reason) return decision.reason;
   if (!isOpenPr(pr)) return 'PR is closed or already merged.';
   if (pr.isDraft) return 'PR is draft.';
@@ -2032,6 +2158,18 @@ function noActionReason(pr, decision, state, now) {
     cooldownActive(state, 'rebase', now)
   ) {
     return 'Stale Code Review needs rebase, but /rebase is inside cooldown.';
+  }
+  if (
+    isManualOnly(pr) &&
+    state.mergePolicyRefusal &&
+    state.mergePolicyRefusal ===
+      mergePolicyFingerprint(
+        pr,
+        options.mergePolicyRevision,
+        alignmentModeOf(options),
+      )
+  ) {
+    return 'Unchanged manual-only PR previously refused by the base branch policy; no paid review.';
   }
   if (isReady(pr) && isManualOnly(pr)) {
     if (
@@ -2086,7 +2224,7 @@ function planPrRoute(snapshot, options = {}) {
     decisions.push({
       pr: pr.number,
       action: decision?.actionKey ?? decision?.type ?? 'none',
-      reason: noActionReason(pr, decision, state, now),
+      reason: noActionReason(pr, decision, state, now, options),
     });
     actions.push(...flattenAction(decision));
   }
@@ -2501,6 +2639,7 @@ function parseStateComment(body) {
   const lines = text.split(/\r?\n/);
   return {
     headSha: valueFromLine(lines, '- Head SHA:'),
+    mergePolicyRefusal: valueFromLine(lines, '- Merge policy refusal:'),
     readySince: valueFromLine(lines, '- Ready since:'),
     lastAction: valueFromLine(lines, '- Last action:'),
     lastActionAt: valueFromLine(lines, '- Last action at:'),
@@ -2539,9 +2678,19 @@ function parseStateComment(body) {
   };
 }
 
+function isTrustedStateComment(
+  comment,
+  trustedAuthors = TRUSTED_STATE_AUTHORS,
+) {
+  const login = comment?.user?.login ?? comment?.author?.login ?? '';
+  return trustedAuthors.includes(normalizeLogin(login));
+}
+
 function latestProjectManagerState(comments) {
-  const stateComments = sortNewest(comments ?? []).filter((comment) =>
-    String(comment.body ?? '').includes(STATE_MARKER),
+  const stateComments = sortNewest(comments ?? []).filter(
+    (comment) =>
+      String(comment.body ?? '').includes(STATE_MARKER) &&
+      isTrustedStateComment(comment),
   );
   return parseStateComment(stateComments[0]?.body);
 }
@@ -2994,6 +3143,7 @@ function enrichPullRequest(pr) {
         'baseRefName',
         'labels',
         'mergeable',
+        'mergeStateStatus',
         'autoMergeRequest',
         'updatedAt',
         'createdAt',
@@ -3173,7 +3323,7 @@ function collectSnapshot(options = {}) {
     '--limit',
     '100',
     '--json',
-    'number,title,url,state,mergedAt,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,labels,mergeable,autoMergeRequest,updatedAt,createdAt',
+    'number,title,url,state,mergedAt,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,labels,mergeable,mergeStateStatus,autoMergeRequest,updatedAt,createdAt',
   ]);
   const issues = ghJson([
     'issue',
@@ -3216,6 +3366,9 @@ function renderStateBody(state) {
     `- Last action at: ${state.lastActionAt ?? ''}`,
     `- Direct merge review: ${state.directMergeReview ?? 'not-run'}`,
     `- Direct merge review at: ${state.directMergeReviewAt ?? ''}`,
+    ...(state.mergePolicyRefusal
+      ? [`- Merge policy refusal: ${state.mergePolicyRefusal}`]
+      : []),
     `- Workflow issue: ${state.workflowIssueNumber ?? ''}`,
     `- Workflow issue URL: ${state.workflowIssueUrl ?? ''}`,
     `- Blocked since: ${state.blockedSince ?? ''}`,
@@ -3275,12 +3428,31 @@ function upsertPrStateComment(number, body, options = {}) {
     return;
   }
 
-  const comments = ghJson(
-    ['api', `repos/${repository}/issues/${number}/comments`, '--paginate'],
-    [],
+  const commentPages = ghJson(
+    [
+      'api',
+      `repos/${repository}/issues/${number}/comments`,
+      '--paginate',
+      '--slurp',
+    ],
+    // ghJson rethrows on a null fallback; false marks a failed lookup instead.
+    false,
   );
-  const existing = sortNewest(comments).find((comment) =>
-    String(comment.body ?? '').includes(STATE_MARKER),
+  // A failed lookup (false fallback) or a non-array payload (e.g. an API error
+  // object parsed from stdout on a non-zero exit) must not be read as "no
+  // state comment yet": skip this upsert instead of crashing the apply phase
+  // or posting a duplicate state comment. The next run retries the upsert.
+  const comments = Array.isArray(commentPages) ? commentPages.flat() : null;
+  if (!comments) {
+    console.warn(
+      `project-manager: skipping state upsert for PR #${number}; comment lookup returned no pages.`,
+    );
+    return;
+  }
+  const existing = sortNewest(comments).find(
+    (comment) =>
+      String(comment.body ?? '').includes(STATE_MARKER) &&
+      isTrustedStateComment(comment),
   );
 
   if (existing?.id) {
@@ -3296,6 +3468,107 @@ function upsertPrStateComment(number, body, options = {}) {
   }
 
   gh(['pr', 'comment', String(number), '--body', body]);
+}
+
+function isTerminalMergePolicyRefusal(error, number) {
+  if (error?.status !== 1) return false;
+  return String(error.stderr ?? '')
+    .split(/\r?\n/)
+    .some((line) => {
+      const match = line
+        .trim()
+        .match(
+          /^(?:X\s+)?Pull request [\w.-]+\/[\w.-]+#(\d+) is not mergeable: the base branch policy prohibits the merge\.$/i,
+        );
+      return Number(match?.[1]) === number;
+    });
+}
+
+// Known base-branch policy incidents are recorded on a tracking issue listed
+// in policy.json; any other PR keeps the ordinary failure reporting.
+function findMergePolicyTracker(
+  repository,
+  number,
+  trackers = MERGE_POLICY_REFUSAL_TRACKERS,
+) {
+  if (!Array.isArray(trackers)) return null;
+  return (
+    trackers.find(
+      (tracker) =>
+        tracker &&
+        typeof tracker.repository === 'string' &&
+        tracker.repository === repository &&
+        Number.isInteger(tracker.pr) &&
+        tracker.pr === number &&
+        Number.isInteger(tracker.issue) &&
+        tracker.issue > 0,
+    ) ?? null
+  );
+}
+
+const REFUSAL_SUPERSEDED_ACTIONS = new Set([
+  'direct-merge',
+  'alignment-review',
+]);
+
+function applyMerge(action, options) {
+  const context = action.mergePolicyContext;
+  const args = ['pr', 'merge', String(action.number), '--squash'];
+  if (context?.headSha) args.push('--match-head-commit', context.headSha);
+  try {
+    gh(args, { dryRun: options.dryRun });
+  } catch (error) {
+    if (
+      !context?.headSha ||
+      !isTerminalMergePolicyRefusal(error, action.number)
+    ) {
+      throw error;
+    }
+
+    // Persist the refusal, never the merge-success state. New failures still
+    // reach the normal reporter. Only incidents listed in policy.json have a
+    // tracking issue.
+    const tracker = findMergePolicyTracker(
+      process.env.GITHUB_REPOSITORY,
+      action.number,
+    );
+    if (!tracker) {
+      // A failed state write must not mask the policy refusal that failed
+      // the run; the refusal is simply retried next run.
+      try {
+        applyAction(context, options);
+      } catch (persistError) {
+        console.warn(
+          `Project Manager: could not persist the merge-policy refusal for PR #${action.number}: ${persistError instanceof Error ? persistError.message : String(persistError)}`,
+        );
+      }
+      throw error;
+    }
+    const run = process.env.GITHUB_RUN_ID;
+    const runLink = /^\d+$/.test(run ?? '')
+      ? `\n\nhttps://github.com/${tracker.repository}/actions/runs/${run}`
+      : '';
+    gh(
+      [
+        'issue',
+        'comment',
+        String(tracker.issue),
+        '--body',
+        `Project Manager deferred PR #${action.number}: GitHub refused the merge under the base branch policy. Head: \`${context.headSha}\`.${runLink}`,
+      ],
+      { dryRun: options.dryRun },
+    );
+    // Persist only after the tracker is notified, so a failed comment is
+    // retried on the next run instead of being skipped by the refusal state.
+    applyAction(context, options);
+    options.policyDeferred.set(
+      action.number,
+      context.state?.mergePolicyRefusal ?? '',
+    );
+    console.warn(
+      `Project Manager: branch policy refused PR #${action.number}; deferred and recorded on #${tracker.issue}.`,
+    );
+  }
 }
 
 function applyAction(action, options = {}) {
@@ -3356,13 +3629,8 @@ function applyAction(action, options = {}) {
     return;
   }
 
-  if (action.type === 'review-approved-merge') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
-    return;
-  }
-
-  if (action.type === 'merge-pr') {
-    gh(['pr', 'merge', String(action.number), '--squash'], { dryRun });
+  if (action.type === 'review-approved-merge' || action.type === 'merge-pr') {
+    applyMerge(action, options);
     return;
   }
 
@@ -3372,9 +3640,16 @@ function applyAction(action, options = {}) {
   }
 
   if (action.type === 'upsert-pr-state') {
-    upsertPrStateComment(action.number, renderStateBody(action.state), {
-      dryRun,
-    });
+    // After a deferred refusal, drop the merge-flow patches the refusal
+    // supersedes (they would overwrite it with merge/review progress) and let
+    // every other state write through with the refusal carried forward.
+    const refusal = options.policyDeferred?.get(action.number);
+    let state = action.state;
+    if (refusal !== undefined) {
+      if (REFUSAL_SUPERSEDED_ACTIONS.has(state.lastAction)) return;
+      state = { ...state, mergePolicyRefusal: refusal };
+    }
+    upsertPrStateComment(action.number, renderStateBody(state), { dryRun });
     return;
   }
 
@@ -3383,14 +3658,15 @@ function applyAction(action, options = {}) {
     if (action.alignmentCtx && review) {
       const result = alignmentActionsForDecision(action.alignmentCtx, review);
       for (const sub of result?.actions ?? []) {
-        applyAction(sub, options);
+        applyAction(
+          withMergePolicyContext(sub, action.mergePolicyContext),
+          options,
+        );
       }
       return;
     }
     if (review?.decision === 'merge') {
-      gh(['pr', 'merge', String(action.number), '--squash'], {
-        dryRun,
-      });
+      applyMerge(action, options);
       return;
     }
     console.log(`Project-manager review required for PR #${action.number}.`);
@@ -3472,6 +3748,7 @@ function main() {
       process.env.PM_ALIGNMENT_MODE ?? 'off',
     ),
     now: getArg('--now', null),
+    mergePolicyRevision: process.env.PM_MERGE_POLICY_REVISION ?? '',
   };
 
   if (applyPlanFile) {
@@ -3484,8 +3761,9 @@ function main() {
       if (reviewAction) reviewByPr.set(reviewAction.number, review);
     }
     const issueByTitle = new Map();
+    const policyDeferred = new Map();
     for (const action of plan.actions ?? []) {
-      applyAction(action, { dryRun, issueByTitle, reviewByPr });
+      applyAction(action, { dryRun, issueByTitle, reviewByPr, policyDeferred });
     }
     return;
   }
@@ -3522,8 +3800,12 @@ module.exports = {
   deriveCheckStatusFromPrChecks,
   deriveCheckStatusFromRollup,
   detectPrProducingWorkflows,
+  findMergePolicyTracker,
+  isTrustedStateComment,
+  latestProjectManagerState,
   firstKnownCheckStatus,
   hasMaintainerRejection,
+  mergePolicyFingerprint,
   hydrateSnapshot,
   latestRebaseNoop,
   lowLoadEligibleEntries,
