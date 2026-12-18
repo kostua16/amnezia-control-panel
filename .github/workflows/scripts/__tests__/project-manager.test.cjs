@@ -3273,3 +3273,57 @@ test(
     assertRefusalPersisted(result.calls, false);
   },
 );
+
+test(
+  'PM-policy-refusal: a one-shot lookup failure skips the refusal write but later writes still carry the fingerprint',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const onceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-once-'));
+    t.after(() => fs.rmSync(onceDir, { recursive: true, force: true }));
+    const result = apply(
+      exactPolicyRefusal,
+      {
+        type: 'upsert-pr-state',
+        number: 1269,
+        state: { lastAction: 'duplicate-flag', duplicateFlaggedAt: NOW },
+      },
+      { TEST_FAIL_LOOKUP_ONCE: path.join(onceDir, 'failed-once') },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(
+      result.stderr,
+      /skipping state upsert for PR #1269; comment lookup returned no pages/,
+    );
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+      ),
+    );
+    const writes = result.calls
+      .flat()
+      .filter(
+        (arg) =>
+          arg.startsWith('body=') &&
+          arg.includes('<!-- project-manager-pr-state -->'),
+      );
+    // The refusal write was skipped, and the deferral still suppresses the
+    // merge-success patch that would otherwise persist `merge` for this head.
+    assert.ok(
+      !writes.some((arg) =>
+        arg.includes('- Last action: merge-policy-refused'),
+      ),
+    );
+    assert.ok(
+      !writes.some((arg) => arg.includes('- Last action: direct-merge')),
+    );
+    assert.ok(
+      !writes.some((arg) => arg.includes('- Direct merge review: merge')),
+    );
+    // A later unrelated write (lookup succeeds again) carries the fingerprint.
+    assert.equal(writes.length, 1);
+    assert.match(writes[0], /- Last action: duplicate-flag/);
+    assert.match(writes[0], /- Merge policy refusal: [a-f0-9]{64}/);
+  },
+);
