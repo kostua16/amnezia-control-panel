@@ -180,8 +180,7 @@ test('workflow and action callers use profiles instead of hardcoded bot lists', 
             const prior = steps.slice(0, index);
             // The policy may be materialized either by a nested actions/checkout
             // (with.path + with.ref) or by plain `git show` from POLICY_SHA
-            // (run + env), which avoids the runner post-step replay crash
-            // actions/runner#2816. Both forms must source it from the exact
+            // (run + env). Both forms must source it from the exact
             // github.workflow_sha expression, and the git show form must read
             // from that SHA and write both artifacts the resolver loads.
             const policyJson =
@@ -189,16 +188,16 @@ test('workflow and action callers use profiles instead of hardcoded bot lists', 
             const policyResolver =
               '.git/workflow-bot-policy/.github/workflows/scripts/resolve-allowed-bots.cjs';
             const materializesPolicy = prior.some((candidate) => {
-              if (candidate.with?.path === '.git/workflow-bot-policy') {
+              if (
+                rel !== 'workflows/pr-improve.yml' &&
+                candidate.with?.path === '.git/workflow-bot-policy'
+              ) {
                 return candidate.with?.ref === '${{ github.workflow_sha }}';
               }
-              const envText = Object.values(candidate.env ?? {})
-                .filter((part) => typeof part === 'string')
-                .join('\n');
               const run =
                 typeof candidate.run === 'string' ? candidate.run : '';
               return (
-                envText.includes('${{ github.workflow_sha }}') &&
+                candidate.env?.POLICY_SHA === '${{ github.workflow_sha }}' &&
                 run.includes('$POLICY_SHA:.github/workflows/policy.json') &&
                 run.includes(
                   '$POLICY_SHA:.github/workflows/scripts/resolve-allowed-bots.cjs',
@@ -229,6 +228,42 @@ test('workflow and action callers use profiles instead of hardcoded bot lists', 
   walk(path.join(repoGithub, 'actions'));
   assert.deepEqual(offenders, []);
   assert.deepEqual([...exceptions], []);
+});
+
+test('PR Improve restores the original setup actions before post-job cleanup', () => {
+  const workflow = load(
+    fs.readFileSync(path.join(__dirname, '..', '..', 'pr-improve.yml'), 'utf8'),
+  );
+  const steps = workflow.jobs.improve.steps;
+  const capture = steps.findIndex(
+    (step) => step.id === 'action-cleanup-source',
+  );
+  const setup = steps.findIndex(
+    (step) => step.uses === './.github/actions/setup-environment',
+  );
+  const switchBase = steps.findIndex((step) =>
+    step.run?.includes('git checkout'),
+  );
+  assert.ok(capture >= 0 && capture < setup && setup < switchBase);
+  assert.match(steps[capture].run, /git rev-parse HEAD/);
+
+  const restore = steps.at(-1);
+  assert.equal(
+    restore.if,
+    "always() && steps.action-cleanup-source.outputs.sha != ''",
+  );
+  assert.equal(
+    restore.env.ACTION_CLEANUP_SHA,
+    '${{ steps.action-cleanup-source.outputs.sha }}',
+  );
+  assert.match(
+    restore.run,
+    /git restore --source="\$ACTION_CLEANUP_SHA" --worktree/,
+  );
+  assert.match(
+    restore.run,
+    /\.github\/actions\/setup-environment\/action\.yml \.github\/actions\/log-rate-limit/,
+  );
 });
 
 test('each policy list entry must contain exactly one login', () => {

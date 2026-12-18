@@ -405,6 +405,13 @@ flowchart LR
 | finalizer             | `pr-finalizer.yml`            | ✓                | ✓                    | ✓                   |
 | antigravityCodeReview | `antigravity-code-review.yml` | ✓                | ✓                    | ✓                   |
 
+PR Improve records the initial checkout before running `setup-environment`. If
+switching to the target branch changes the setup action manifest or its local
+rate-limit action, the final step restores the original files before runner
+cleanup, including after an analysis failure. The bot policy still comes from
+the workflow commit. The `resolve-allowed-bots` tests check the workflow step
+order, restore scope, and policy source.
+
 ---
 
 ## §6a Issue → `/fix-issue` → PR — `fix-issue.yml`

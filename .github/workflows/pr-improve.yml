@@ -94,6 +94,12 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GH_PAT }}
 
+      - name: Record checkout for action cleanup
+        id: action-cleanup-source
+        run: |
+          cleanup_sha=$(git rev-parse HEAD)
+          printf 'sha=%s\n' "$cleanup_sha" >> "$GITHUB_OUTPUT"
+
       - uses: ./.github/actions/setup-environment
         with:
           github-token: ${{ secrets.GH_PAT }}
@@ -161,14 +167,8 @@ jobs:
         if: steps.metadata.outputs.should_analyze == 'true'
         uses: ./.github/actions/setup-bot-git
 
-      # The agent action may come from an older target branch, so the policy is
-      # read from the workflow-file commit. Plain git instead of a nested
-      # actions/checkout: a checkout after local composite actions with post
-      # steps crashes runner post-step replay (actions/runner#2816,
-      # "Index was out of range"). fetch-depth: 0 above normally already has
-      # the commit locally; the cat-file precheck fetches it explicitly if a
-      # future shallow-fetch change drops it, instead of failing with an
-      # opaque "bad object".
+      # Read policy from the workflow commit even when the agent runs on an
+      # older target branch. Fetch that commit if it is missing locally.
       - name: Materialize workflow bot policy
         if: steps.metadata.outputs.should_analyze == 'true'
         env:
@@ -291,6 +291,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh pr edit "${{ matrix.pr-number }}" --add-label "planning-intake-open"
+
+      # Switching to the PR base can replace the composite manifest after its
+      # post steps have been registered (actions/runner#2816). Restore the
+      # original manifest and its local post action even if analysis failed.
+      - name: Restore setup actions for cleanup
+        if: always() && steps.action-cleanup-source.outputs.sha != ''
+        env:
+          ACTION_CLEANUP_SHA: ${{ steps.action-cleanup-source.outputs.sha }}
+        run: |
+          git restore --source="$ACTION_CLEANUP_SHA" --worktree -- \
+            .github/actions/setup-environment/action.yml .github/actions/log-rate-limit
 
   wake-orchestrator:
     needs: [collect-targets, improve]
