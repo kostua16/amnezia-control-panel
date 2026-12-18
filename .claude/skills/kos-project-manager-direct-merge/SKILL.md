@@ -49,5 +49,5 @@ Any of these block direct merge (including during a veto window):
 ## Failure behavior
 
 - Invalid review JSON means hold.
-- Merge command failure creates/reuses a workflow issue and `/fix`es it.
+- Merge command failure creates/reuses a workflow issue and `/fix`es it, except a terminal base-branch policy refusal: that is persisted as `merge-policy-refused` state (no further paid review while the merge evidence is unchanged) and, for PRs listed in `policy.json` `projectManager.mergePolicyRefusalTrackers`, recorded as a comment on the tracking issue instead.
 - Do not use `--auto`; direct merge uses squash merge.

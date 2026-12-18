@@ -117,6 +117,7 @@
     "alignmentMention": "@kostua16",
     "alignmentVetoWindowHours": 4,
     "maxAlignmentFixRounds": 3,
+    "trustedStateAuthors": ["kostua16", "github-actions"],
     "mergePolicyRefusalTrackers": [
       {
         "repository": "kostua16/amnezia-control-panel",

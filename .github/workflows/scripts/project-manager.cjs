@@ -56,6 +56,18 @@ const MAX_ALIGNMENT_FIX_ROUNDS = Number(
 const MAX_FIX_REVIEW_ROUNDS = Number(
   PM_ALIGNMENT_POLICY.maxFixReviewRounds ?? 3,
 );
+// Only comments from these logins may carry project-manager state. Empty means
+// unrestricted (legacy behavior). "[bot]" suffixes and case are ignored because
+// REST and gh pr view spell the same bot differently.
+const normalizeLogin = (login) =>
+  String(login ?? '')
+    .replace(/\[bot\]$/i, '')
+    .toLowerCase();
+const TRUSTED_STATE_AUTHORS = (
+  Array.isArray(PM_ALIGNMENT_POLICY.trustedStateAuthors)
+    ? PM_ALIGNMENT_POLICY.trustedStateAuthors
+    : []
+).map(normalizeLogin);
 const MERGE_POLICY_REFUSAL_TRACKERS =
   PM_ALIGNMENT_POLICY.mergePolicyRefusalTrackers ?? [];
 const PROTECTED_MERGE_AUTHORITY_PATHS =
@@ -2650,9 +2662,20 @@ function parseStateComment(body) {
   };
 }
 
+function isTrustedStateComment(
+  comment,
+  trustedAuthors = TRUSTED_STATE_AUTHORS,
+) {
+  if (trustedAuthors.length === 0) return true;
+  const login = comment?.user?.login ?? comment?.author?.login ?? '';
+  return trustedAuthors.includes(normalizeLogin(login));
+}
+
 function latestProjectManagerState(comments) {
-  const stateComments = sortNewest(comments ?? []).filter((comment) =>
-    String(comment.body ?? '').includes(STATE_MARKER),
+  const stateComments = sortNewest(comments ?? []).filter(
+    (comment) =>
+      String(comment.body ?? '').includes(STATE_MARKER) &&
+      isTrustedStateComment(comment),
   );
   return parseStateComment(stateComments[0]?.body);
 }
@@ -3397,12 +3420,13 @@ function upsertPrStateComment(number, body, options = {}) {
       '--paginate',
       '--slurp',
     ],
-    [],
+    // ghJson rethrows on a null fallback; false marks a failed lookup instead.
+    false,
   );
-  // A non-array payload (e.g. an API error object parsed from stdout on a
-  // non-zero exit) means the lookup failed; skip this upsert instead of
-  // crashing the apply phase or posting a duplicate state comment. The next
-  // run retries the upsert.
+  // A failed lookup (false fallback) or a non-array payload (e.g. an API error
+  // object parsed from stdout on a non-zero exit) must not be read as "no
+  // state comment yet": skip this upsert instead of crashing the apply phase
+  // or posting a duplicate state comment. The next run retries the upsert.
   const comments = Array.isArray(commentPages) ? commentPages.flat() : null;
   if (!comments) {
     console.warn(
@@ -3410,8 +3434,10 @@ function upsertPrStateComment(number, body, options = {}) {
     );
     return;
   }
-  const existing = sortNewest(comments).find((comment) =>
-    String(comment.body ?? '').includes(STATE_MARKER),
+  const existing = sortNewest(comments).find(
+    (comment) =>
+      String(comment.body ?? '').includes(STATE_MARKER) &&
+      isTrustedStateComment(comment),
   );
 
   if (existing?.id) {
@@ -3465,6 +3491,11 @@ function findMergePolicyTracker(
   );
 }
 
+const REFUSAL_SUPERSEDED_ACTIONS = new Set([
+  'direct-merge',
+  'alignment-review',
+]);
+
 function applyMerge(action, options) {
   const context = action.mergePolicyContext;
   const args = ['pr', 'merge', String(action.number), '--squash'];
@@ -3504,7 +3535,10 @@ function applyMerge(action, options) {
     // Persist only after the tracker is notified, so a failed comment is
     // retried on the next run instead of being skipped by the refusal state.
     applyAction(context, options);
-    options.policyDeferred.add(action.number);
+    options.policyDeferred.set(
+      action.number,
+      context.state?.mergePolicyRefusal ?? '',
+    );
     console.warn(
       `Project Manager: branch policy refused PR #${action.number}; deferred and recorded on #${tracker.issue}.`,
     );
@@ -3580,12 +3614,16 @@ function applyAction(action, options = {}) {
   }
 
   if (action.type === 'upsert-pr-state') {
-    // Skip exactly the merge-success patch that follows a deferred refusal;
-    // later state writes for the same PR (e.g. duplicate-flag) still apply.
-    if (options.policyDeferred?.delete(action.number)) return;
-    upsertPrStateComment(action.number, renderStateBody(action.state), {
-      dryRun,
-    });
+    // After a deferred refusal, drop the merge-flow patches the refusal
+    // supersedes (they would overwrite it with merge/review progress) and let
+    // every other state write through with the refusal carried forward.
+    const refusal = options.policyDeferred?.get(action.number);
+    let state = action.state;
+    if (refusal !== undefined) {
+      if (REFUSAL_SUPERSEDED_ACTIONS.has(state.lastAction)) return;
+      state = { ...state, mergePolicyRefusal: refusal };
+    }
+    upsertPrStateComment(action.number, renderStateBody(state), { dryRun });
     return;
   }
 
@@ -3697,7 +3735,7 @@ function main() {
       if (reviewAction) reviewByPr.set(reviewAction.number, review);
     }
     const issueByTitle = new Map();
-    const policyDeferred = new Set();
+    const policyDeferred = new Map();
     for (const action of plan.actions ?? []) {
       applyAction(action, { dryRun, issueByTitle, reviewByPr, policyDeferred });
     }
@@ -3737,6 +3775,8 @@ module.exports = {
   deriveCheckStatusFromRollup,
   detectPrProducingWorkflows,
   findMergePolicyTracker,
+  isTrustedStateComment,
+  latestProjectManagerState,
   firstKnownCheckStatus,
   hasMaintainerRejection,
   mergePolicyFingerprint,

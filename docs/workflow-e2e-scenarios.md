@@ -601,7 +601,7 @@ Alignment review mode: the `PM_ALIGNMENT_MODE` repo variable (or the
 with a three-way verdict — `merge` / `request_fixes` / `hold` — and closes
 the gate autonomously (PM39+). Knobs live in `policy.json` →
 `projectManager` (mention handle, veto window hours, fix-round cap,
-protected merge-authority paths, merge-policy refusal trackers).
+protected merge-authority paths, merge-policy refusal trackers, trusted state-comment authors).
 
 ```mermaid
 flowchart TD

@@ -15,6 +15,8 @@ const {
   creationTimeAutomationNeedsReview,
   decidePrAction,
   findMergePolicyTracker,
+  isTrustedStateComment,
+  latestProjectManagerState,
   deriveCheckStatusFromPrChecks,
   deriveCheckStatusFromRollup,
   firstKnownCheckStatus,
@@ -2332,7 +2334,8 @@ function policyRefusalFixture(t) {
         "const fs = require('node:fs');",
         'const args = process.argv.slice(2);',
         "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
-        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, body: '<!-- project-manager-pr-state -->' }]]));",
+        "if (args[0] === 'api' && !args.includes('PATCH') && process.env.TEST_FAIL_LOOKUP) { console.error('lookup failed'); process.exit(1); }",
+        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, user: { login: 'kostua16' }, body: '<!-- project-manager-pr-state -->' }]]));",
         "if (args[0] === 'issue' && process.env.TEST_FAIL_ISSUE) { console.error('issue comment failed'); process.exit(1); }",
         "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
       ].join('\n'),
@@ -2718,3 +2721,89 @@ test(
     );
   },
 );
+
+test(
+  'PM-policy-refusal: later merge-flow state patches never overwrite the persisted refusal',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, {
+      type: 'upsert-pr-state',
+      number: 1269,
+      state: { lastAction: 'alignment-review' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const writes = result.calls
+      .flat()
+      .filter(
+        (arg) =>
+          arg.startsWith('body=') &&
+          arg.includes('<!-- project-manager-pr-state -->'),
+      );
+    assert.ok(writes.length > 0);
+    assert.ok(
+      writes.every((arg) => arg.includes('- Merge policy refusal: ')),
+      'every state write after the refusal keeps the fingerprint',
+    );
+    assert.ok(
+      !writes.some((arg) => arg.includes('- Last action: alignment-review')),
+    );
+    assert.ok(
+      writes[writes.length - 1].includes('- Last action: merge-policy-refused'),
+    );
+  },
+);
+
+test(
+  'PM-policy-refusal: a failed comment lookup skips the state upsert instead of duplicating it',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_LOOKUP: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!result.calls.some((args) => args.includes('PATCH')));
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('<!-- project-manager-pr-state -->')),
+    );
+  },
+);
+
+test('PM-policy-refusal: only trusted authors may carry project-manager state', () => {
+  const trusted = ['kostua16', 'github-actions'];
+  const mine = { user: { login: 'kostua16' } };
+  const bot = { user: { login: 'github-actions[bot]' } };
+  const cliBot = { author: { login: 'github-actions' } };
+  const stranger = { user: { login: 'attacker' } };
+  assert.equal(isTrustedStateComment(mine, trusted), true);
+  assert.equal(isTrustedStateComment(bot, trusted), true);
+  assert.equal(isTrustedStateComment(cliBot, trusted), true);
+  assert.equal(isTrustedStateComment(stranger, trusted), false);
+  assert.equal(isTrustedStateComment({}, trusted), false);
+  assert.equal(isTrustedStateComment(stranger, []), true);
+});
+
+test('PM-policy-refusal: a newer forged state comment is ignored', () => {
+  const body = (head, extra = '') =>
+    ['<!-- project-manager-pr-state -->', `- Head SHA: ${head}`, extra]
+      .filter(Boolean)
+      .join('\n');
+  const real = {
+    user: { login: 'kostua16' },
+    createdAt: '2026-12-18T10:00:00Z',
+    body: body('real-head'),
+  };
+  const forged = {
+    user: { login: 'attacker' },
+    createdAt: '2026-12-18T11:00:00Z',
+    body: body('forged-head', '- Merge policy refusal: ' + 'a'.repeat(64)),
+  };
+  const state = latestProjectManagerState([real, forged]);
+  assert.equal(state.headSha, 'real-head');
+  assert.equal(state.mergePolicyRefusal, '');
+});
