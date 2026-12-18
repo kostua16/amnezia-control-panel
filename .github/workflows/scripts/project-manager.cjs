@@ -56,6 +56,8 @@ const MAX_ALIGNMENT_FIX_ROUNDS = Number(
 const MAX_FIX_REVIEW_ROUNDS = Number(
   PM_ALIGNMENT_POLICY.maxFixReviewRounds ?? 3,
 );
+const MERGE_POLICY_REFUSAL_TRACKERS =
+  PM_ALIGNMENT_POLICY.mergePolicyRefusalTrackers ?? [];
 const PROTECTED_MERGE_AUTHORITY_PATHS =
   PM_ALIGNMENT_POLICY.protectedMergeAuthorityPaths ?? [
     '.github/workflows/project-manager.yml',
@@ -3410,6 +3412,28 @@ function isTerminalMergePolicyRefusal(error, number) {
     });
 }
 
+// Known base-branch policy incidents are recorded on a tracking issue listed
+// in policy.json; any other PR keeps the ordinary failure reporting.
+function findMergePolicyTracker(
+  repository,
+  number,
+  trackers = MERGE_POLICY_REFUSAL_TRACKERS,
+) {
+  if (!Array.isArray(trackers)) return null;
+  return (
+    trackers.find(
+      (tracker) =>
+        tracker &&
+        typeof tracker.repository === 'string' &&
+        tracker.repository === repository &&
+        Number.isInteger(tracker.pr) &&
+        tracker.pr === number &&
+        Number.isInteger(tracker.issue) &&
+        tracker.issue > 0,
+    ) ?? null
+  );
+}
+
 function applyMerge(action, options) {
   const context = action.mergePolicyContext;
   const args = ['pr', 'merge', String(action.number), '--squash'];
@@ -3425,32 +3449,28 @@ function applyMerge(action, options) {
     }
 
     // Persist the refusal, never the merge-success state. New failures still
-    // reach the normal reporter. Only the confirmed incident has a known issue.
+    // reach the normal reporter. Only incidents listed in policy.json have a
+    // tracking issue.
     applyAction(context, options);
-    const tracker =
-      process.env.GITHUB_REPOSITORY === 'kostua16/amnezia-control-panel' &&
-      action.number === 1269
-        ? 1305
-        : null;
+    const tracker = findMergePolicyTracker(
+      process.env.GITHUB_REPOSITORY,
+      action.number,
+    );
     if (!tracker) throw error;
     options.policyDeferred.add(action.number);
     const run = process.env.GITHUB_RUN_ID;
     const runLink = /^\d+$/.test(run ?? '')
-      ? '\n\nhttps://github.com/kostua16/amnezia-control-panel/actions/runs/' +
-        run
+      ? `\n\nhttps://github.com/${tracker.repository}/actions/runs/${run}`
       : '';
     gh([
       'issue',
       'comment',
-      String(tracker),
+      String(tracker.issue),
       '--body',
-      'Project Manager deferred PR #1269: GitHub refused the merge under the base branch policy. Head: `' +
-        context.headSha +
-        '`.' +
-        runLink,
+      `Project Manager deferred PR #${action.number}: GitHub refused the merge under the base branch policy. Head: \`${context.headSha}\`.${runLink}`,
     ]);
     console.warn(
-      'Project Manager: branch policy refused PR #1269; deferred and recorded on #1305.',
+      `Project Manager: branch policy refused PR #${action.number}; deferred and recorded on #${tracker.issue}.`,
     );
   }
 }
@@ -3678,6 +3698,7 @@ module.exports = {
   deriveCheckStatusFromPrChecks,
   deriveCheckStatusFromRollup,
   detectPrProducingWorkflows,
+  findMergePolicyTracker,
   firstKnownCheckStatus,
   hasMaintainerRejection,
   hydrateSnapshot,

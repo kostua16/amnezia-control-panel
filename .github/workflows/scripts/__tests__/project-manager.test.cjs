@@ -14,6 +14,7 @@ const {
   classifyPrForAlignment,
   creationTimeAutomationNeedsReview,
   decidePrAction,
+  findMergePolicyTracker,
   deriveCheckStatusFromPrChecks,
   deriveCheckStatusFromRollup,
   firstKnownCheckStatus,
@@ -2375,7 +2376,7 @@ function policyRefusalFixture(t) {
     assert.equal(result.status, 0, result.stderr);
     return fs.readFileSync(outputFile, 'utf8');
   }
-  function apply(message, extraAction) {
+  function apply(message, extraAction, env = {}) {
     if (extraAction) {
       const planned = JSON.parse(fs.readFileSync(planFile, 'utf8'));
       planned.actions.push(extraAction);
@@ -2394,7 +2395,7 @@ function policyRefusalFixture(t) {
           reason: 'valid review after an earlier recovered warning',
         }),
       ],
-      { TEST_REFUSAL: message },
+      { TEST_REFUSAL: message, ...env },
     );
     const calls = fs
       .readFileSync(callsFile, 'utf8')
@@ -2426,9 +2427,16 @@ test('PM-policy-refusal: persist known refusal, continue the queue, skip unchang
         args.join(' ') === 'pr merge 1269 --squash --match-head-commit abc123',
     ),
   );
+  const trackerComment = result.calls.find(
+    (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+  );
+  assert.ok(trackerComment);
+  const trackerBody = trackerComment[trackerComment.indexOf('--body') + 1];
+  assert.match(trackerBody, /deferred PR #1269:/);
+  assert.match(trackerBody, /Head: `abc123`/);
   assert.ok(
-    result.calls.some(
-      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+    trackerBody.endsWith(
+      'https://github.com/kostua16/amnezia-control-panel/actions/runs/50252684685',
     ),
   );
   assert.ok(
@@ -2516,6 +2524,62 @@ test('PM-policy-refusal: other terminal errors stay failures for the ordinary re
       !result.calls
         .flat()
         .some((arg) => arg.includes('Last action: merge-policy-refused')),
+    );
+  }
+});
+
+test('PM-policy-refusal: tracker lookup is exact on repository and PR number', () => {
+  const trackers = [{ repository: 'o/r', pr: 7, issue: 70 }];
+  assert.equal(findMergePolicyTracker('o/r', 7, trackers).issue, 70);
+  assert.equal(findMergePolicyTracker('o/other', 7, trackers), null);
+  assert.equal(findMergePolicyTracker('o/r', 8, trackers), null);
+  assert.equal(findMergePolicyTracker(undefined, 7, trackers), null);
+  assert.equal(findMergePolicyTracker('o/r', 7, []), null);
+  assert.equal(findMergePolicyTracker('o/r', 7, undefined)?.issue, undefined);
+});
+
+test('PM-policy-refusal: malformed tracker entries are ignored', () => {
+  for (const entry of [
+    null,
+    {},
+    { repository: 'o/r', pr: '7', issue: 70 },
+    { repository: 'o/r', pr: 7, issue: '70' },
+    { repository: 'o/r', pr: 7, issue: 0 },
+    { repository: 'o/r', pr: 7 },
+  ]) {
+    assert.equal(findMergePolicyTracker('o/r', 7, [entry]), null);
+  }
+  assert.equal(findMergePolicyTracker('o/r', 7, 'not-an-array'), null);
+});
+
+test('PM-policy-refusal: policy.json lists the confirmed #1269 incident', () => {
+  const policy = JSON.parse(
+    fs.readFileSync(path.resolve(__dirname, '../../policy.json'), 'utf8'),
+  );
+  const trackers = policy.projectManager.mergePolicyRefusalTrackers;
+  assert.ok(Array.isArray(trackers));
+  assert.deepEqual(
+    findMergePolicyTracker('kostua16/amnezia-control-panel', 1269, trackers),
+    { repository: 'kostua16/amnezia-control-panel', pr: 1269, issue: 1305 },
+  );
+});
+
+test('PM-policy-refusal: refusal outside a configured tracker persists state but is still reported', (t) => {
+  const { candidate, plan, apply } = policyRefusalFixture(t);
+  plan([candidate]);
+  for (const env of [
+    { GITHUB_REPOSITORY: 'someone-else/amnezia-control-panel' },
+    { GITHUB_REPOSITORY: '' },
+  ]) {
+    const result = apply(exactPolicyRefusal, undefined, env);
+    assert.notEqual(result.status, 0);
+    assert.ok(
+      !result.calls.some((args) => args.join(' ').startsWith('issue comment')),
+    );
+    assert.ok(
+      result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: merge-policy-refused')),
     );
   }
 });
