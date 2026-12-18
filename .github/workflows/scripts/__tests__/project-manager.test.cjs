@@ -2895,3 +2895,228 @@ test('PM-policy-refusal: unusable trustedStateAuthors falls back to workflow bot
   // Unset repository: only the workflow bot is trusted, never everyone.
   assert.deepEqual(probe([], ''), { owner: false, bot: true, stranger: false });
 });
+
+const MERGE_READY_LABELS = [
+  'ai-review-passed',
+  'security-review-passed',
+  'flow/finalizer-dispatched',
+];
+
+test('PM-merge-pin: every merge-capable action carries the evaluated head', () => {
+  // Stalled workflow-issue path: pre-review and live-verdict shapes.
+  const stalled = (extra) =>
+    decidePrAction(
+      readyPr({
+        labels: MERGE_READY_LABELS,
+        projectManagerState: { headSha: 'abc123', readySince: READY_2H },
+        ...extra,
+      }),
+      { now: NOW },
+    );
+  const review = stalled().actions.find(
+    (action) => action.type === 'direct-merge-review-required',
+  );
+  assert.equal(review.headSha, 'abc123');
+  const merge = stalled({
+    projectManagerReview: { decision: 'merge', reason: 'safe' },
+  }).actions.find((action) => action.type === 'merge-pr');
+  assert.equal(merge.headSha, 'abc123');
+
+  // Manual-only path: review required and merge.
+  const manualLabels = [
+    'ai-review-passed',
+    'security-review-passed',
+    'flow/manual-only',
+    'maintainer-approved',
+  ];
+  const manual = (extra) =>
+    decidePrAction(
+      readyPr({
+        labels: manualLabels,
+        projectManagerState: { headSha: 'abc123', readySince: READY_2H },
+        ...extra,
+      }),
+      { now: NOW },
+    );
+  assert.equal(manual().headSha, 'abc123');
+  assert.equal(
+    manual({
+      projectManagerReview: { decision: 'merge', reason: 'approved' },
+    }).actions.find((action) => action.type === 'merge-pr').headSha,
+    'abc123',
+  );
+
+  // Alignment path: review required and merge after the live verdict.
+  const alignment = decidePrAction(alignmentPr(), ENFORCE);
+  assert.equal(alignment.headSha, 'abc123');
+  const alignmentMerge = alignmentActionsForDecision(alignment.alignmentCtx, {
+    decision: 'merge',
+    reason: 'aligned',
+  }).actions.find((action) => action.type === 'merge-pr');
+  assert.equal(alignmentMerge.headSha, 'abc123');
+});
+
+const pmCli = path.resolve(__dirname, '../project-manager.cjs');
+
+function dryRunApply(t, actions, review) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-pin-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const planFile = path.join(dir, 'plan.json');
+  fs.writeFileSync(planFile, JSON.stringify({ actions }));
+  const result = spawnSync(
+    process.execPath,
+    [
+      pmCli,
+      '--apply-plan',
+      planFile,
+      '--dry-run',
+      'true',
+      '--review-json',
+      JSON.stringify(review),
+    ],
+    { encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: '' } },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+test('PM-merge-pin: apply pins the merge to the head carried by the action', (t) => {
+  const merge = { decision: 'merge', reason: 'safe' };
+  // Unpinned legacy action shapes still merge without the flag.
+  assert.match(
+    dryRunApply(t, [{ type: 'merge-pr', number: 42 }], merge),
+    /\[dry-run\] gh pr merge 42 --squash\r?\n/,
+  );
+  for (const type of ['merge-pr', 'review-approved-merge']) {
+    assert.match(
+      dryRunApply(t, [{ type, number: 42, headSha: 'abc123' }], merge),
+      /\[dry-run\] gh pr merge 42 --squash --match-head-commit abc123\r?\n/,
+    );
+  }
+  assert.match(
+    dryRunApply(
+      t,
+      [{ type: 'direct-merge-review-required', number: 42, headSha: 'abc123' }],
+      merge,
+    ),
+    /\[dry-run\] gh pr merge 42 --squash --match-head-commit abc123\r?\n/,
+  );
+  // The manual-only refusal context keeps winning over the action head.
+  assert.match(
+    dryRunApply(
+      t,
+      [
+        {
+          type: 'merge-pr',
+          number: 42,
+          headSha: 'old111',
+          mergePolicyContext: { headSha: 'abc123' },
+        },
+      ],
+      merge,
+    ),
+    /--match-head-commit abc123\r?\n/,
+  );
+});
+
+test('PM-merge-pin: a live merge verdict on a stalled non-manual PR merges pinned end to end', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-pin-e2e-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'snapshot.json');
+  const planFile = path.join(dir, 'plan.json');
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({
+      openPullRequests: [
+        readyPr({
+          labels: MERGE_READY_LABELS,
+          projectManagerState: { headSha: 'abc123', readySince: READY_2H },
+        }),
+      ],
+    }),
+  );
+  const env = { ...process.env, GITHUB_REPOSITORY: '' };
+  const planned = spawnSync(
+    process.execPath,
+    [
+      pmCli,
+      '--state-file',
+      stateFile,
+      '--route',
+      'prs',
+      '--now',
+      NOW,
+      '--plan-file',
+      planFile,
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(planned.status, 0, planned.stderr);
+  const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+  assert.ok(
+    plan.actions.some(
+      (action) =>
+        action.type === 'direct-merge-review-required' &&
+        action.headSha === 'abc123',
+    ),
+  );
+  const applied = spawnSync(
+    process.execPath,
+    [
+      pmCli,
+      '--apply-plan',
+      planFile,
+      '--dry-run',
+      'true',
+      '--review-json',
+      JSON.stringify({ decision: 'merge', reason: 'safe' }),
+    ],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.match(
+    applied.stdout,
+    /\[dry-run\] gh pr merge 42 --squash --match-head-commit abc123\r?\n/,
+  );
+});
+
+test(
+  'PM-merge-pin: a head that moved before the merge is skipped, not reported or recorded as a refusal',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(
+      'GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)',
+      {
+        type: 'dispatch-workflow',
+        workflow: 'pr-finalizer.yml',
+        ref: 'main',
+        inputs: { pr_number: '73' },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /head moved before merge/);
+    assert.ok(
+      result.calls.some(
+        (args) =>
+          args.join(' ') ===
+          'pr merge 1269 --squash --match-head-commit abc123',
+      ),
+    );
+    // The queue continues past the skipped merge.
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 2).join(' ') === 'workflow run',
+      ),
+    );
+    assert.ok(
+      !result.calls.some((args) => args.join(' ').startsWith('issue comment')),
+    );
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('Last action: merge-policy-refused')),
+    );
+  },
+);

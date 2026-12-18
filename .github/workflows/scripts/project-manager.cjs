@@ -948,11 +948,13 @@ function stalledReadyAction(pr, state, readySince, now) {
       number: pr.number,
       method: 'squash',
       actionKey: 'direct-merge',
+      headSha: pr.headRefOid ?? pr.headSha ?? '',
     });
   } else {
     actions.push({
       type: 'direct-merge-review-required',
       number: pr.number,
+      headSha: pr.headRefOid ?? pr.headSha ?? '',
       actionKey: 'direct-merge-review',
       readySince,
       prompt:
@@ -989,6 +991,7 @@ function manualOnlyAction(pr, state, readySince, now) {
     return {
       type: 'direct-merge-review-required',
       number: pr.number,
+      headSha: pr.headRefOid ?? pr.headSha ?? '',
       actionKey: 'manual-direct-merge-review',
       prompt:
         'Run kos-project-manager read-only PR review before manual-only direct merge.',
@@ -1019,6 +1022,7 @@ function manualOnlyAction(pr, state, readySince, now) {
         number: pr.number,
         method: 'squash',
         actionKey: 'direct-merge',
+        headSha: pr.headRefOid ?? pr.headSha ?? '',
       },
       makeStatePatch(pr, state, 'direct-merge', now, {
         readySince,
@@ -1255,6 +1259,7 @@ function alignmentMergeActions(ctx, review) {
       number: ctx.number,
       method: 'squash',
       actionKey: 'direct-merge',
+      headSha: ctx.headSha,
     },
     alignmentStatePatch(ctx, 'direct-merge', {
       directMergeReview: 'merge',
@@ -1444,6 +1449,7 @@ function alignmentManualOnlyAction(pr, state, readySince, now) {
   return {
     type: 'direct-merge-review-required',
     number: pr.number,
+    headSha: ctx.headSha,
     actionKey: 'alignment-review',
     prompt:
       'Run the kos-project-manager alignment review before closing the manual-only gate.',
@@ -3470,6 +3476,13 @@ function upsertPrStateComment(number, body, options = {}) {
   gh(['pr', 'comment', String(number), '--body', body]);
 }
 
+function isHeadMovedMergeError(error) {
+  return (
+    error?.status === 1 &&
+    /Head branch was modified/i.test(String(error.stderr ?? ''))
+  );
+}
+
 function isTerminalMergePolicyRefusal(error, number) {
   if (error?.status !== 1) return false;
   return String(error.stderr ?? '')
@@ -3513,11 +3526,22 @@ const REFUSAL_SUPERSEDED_ACTIONS = new Set([
 
 function applyMerge(action, options) {
   const context = action.mergePolicyContext;
+  // Pin every merge to the head that was evaluated, so a push that lands
+  // between planning and applying is never merged unreviewed.
+  const headSha = context?.headSha || action.headSha || '';
   const args = ['pr', 'merge', String(action.number), '--squash'];
-  if (context?.headSha) args.push('--match-head-commit', context.headSha);
+  if (headSha) args.push('--match-head-commit', headSha);
   try {
     gh(args, { dryRun: options.dryRun });
   } catch (error) {
+    if (isHeadMovedMergeError(error)) {
+      // The head changed after it was reviewed; the next run re-evaluates the
+      // PR at its new head instead of failing the whole apply loop.
+      console.warn(
+        `Project Manager: PR #${action.number} head moved before merge; skipping, the next run re-evaluates.`,
+      );
+      return;
+    }
     if (
       !context?.headSha ||
       !isTerminalMergePolicyRefusal(error, action.number)
