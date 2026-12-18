@@ -10,8 +10,12 @@ function hasControlBytes(value) {
     return (
       (code < 0x20 && !' \t\n\r'.includes(ch)) ||
       (code >= 0x7f && code <= 0x9f) ||
+      code === 0xad ||
+      code === 0x61c ||
+      (code >= 0x200e && code <= 0x200f) ||
       (code >= 0x202a && code <= 0x202e) ||
-      (code >= 0x2066 && code <= 0x2069)
+      (code >= 0x2066 && code <= 0x206f) ||
+      code === 0xfeff
     );
   });
 }
@@ -33,34 +37,83 @@ test('escapeInline separates tokens instead of fusing them on control bytes', ()
 });
 
 test('escapeInline strips C1 and bidi controls as separators', () => {
+  // U+0085 (NEL) is a C1 control that is not a CSI initiator; U+009B is one
+  // and is covered by the 8-bit CSI tests below.
   const output = escapeInline(
-    'x' + String.fromCharCode(0x202e) + 'y' + String.fromCharCode(0x9b) + 'z',
+    'x' + String.fromCharCode(0x202e) + 'y' + String.fromCharCode(0x85) + 'z',
   );
 
   assert.equal(output, 'x y z');
   assert.equal(hasControlBytes(output), false);
 });
 
-test('escapeInline preserves HTML comment content instead of dropping it', () => {
+test('escapeInline strips 8-bit CSI sequences whole, leaving no parameter residue', () => {
+  const output = escapeInline(String.fromCharCode(0x9b) + '31mcolored');
+
+  assert.equal(output, 'colored');
+  assert.equal(output.includes('31m'), false);
+});
+
+test('escapeInline strips OSC and other string escape sequences whole', () => {
+  const belTerminated =
+    'x' +
+    String.fromCharCode(0x1b) +
+    ']0;title' +
+    String.fromCharCode(0x07) +
+    'y';
+  assert.equal(escapeInline(belTerminated), 'x y');
+
+  const stTerminated =
+    'u' +
+    String.fromCharCode(0x1b) +
+    ']8;;link' +
+    String.fromCharCode(0x1b) +
+    '\\v';
+  assert.equal(escapeInline(stTerminated), 'u v');
+
+  assert.equal(
+    escapeInline('a' + String.fromCharCode(0x1b) + '(B' + 'b'),
+    'a b',
+  );
+});
+
+test('escapeInline strips LRM, RLM, ALM and zero-width format characters', () => {
+  const output = escapeInline(
+    'a' +
+      String.fromCharCode(0x200e) +
+      'b' +
+      String.fromCharCode(0x200f) +
+      'c' +
+      String.fromCharCode(0x61c) +
+      'd' +
+      String.fromCharCode(0xfeff) +
+      'e',
+  );
+
+  assert.equal(output, 'a b c d e');
+  assert.equal(hasControlBytes(output), false);
+});
+
+test('escapeInline renders tracker markers with visible neutralized delimiters', () => {
   const output = escapeInline(
     'dedupes on the first-line marker `<!-- pm-merge-policy-refusal pr=1356 head=abc123 -->`',
   );
 
   assert.equal(
     output,
-    "dedupes on the first-line marker ' pm-merge-policy-refusal pr=1356 head=abc123 '",
+    "dedupes on the first-line marker ' <!- - pm-merge-policy-refusal pr=1356 head=abc123 - -> '",
   );
 });
 
 test('escapeInline keeps mid-sentence comments from fusing words', () => {
   assert.equal(
     escapeInline('before<!-- hidden -->after'),
-    'before hidden after',
+    'before <!- - hidden - -> after',
   );
 });
 
 test('escapeInline neutralizes nested and unclosed comment delimiters', () => {
-  assert.equal(escapeInline('foo<!-- <!-- -->bar'), 'foo <!- - bar');
+  assert.equal(escapeInline('foo<!-- <!-- -->bar'), 'foo <!- - <!- - - -> bar');
   assert.equal(escapeInline('trailing <!-- oops'), 'trailing <!- - oops');
 });
 

@@ -195,25 +195,36 @@ function summarizePhaseSuggestions(phaseSuggestions, sourcePrNumber) {
 function escapeInline(value) {
   return (
     String(value ?? '')
-      // Remove complete ANSI escape sequences first (7-bit ESC and 8-bit C1 CSI
-      // initiators) so their parameter bytes leave no `[31m`-style residue, then
-      // replace every remaining control or format character (C0, DEL, C1, bidi
-      // isolates) with a space - deleting them outright would fuse adjacent
-      // tokens, and a raw control byte makes `gh pr diff` refuse to render the
-      // PR and can corrupt terminal output.
-      .replace(/[\u001b\u009b]\[[0-9;:<=>?]*[ -/]*[@-~]/g, ' ')
-      .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')
+      // Remove complete ANSI escape sequences first - 7-bit `ESC [` and 8-bit
+      // U+009B CSI (the C1 byte is itself the initiator and takes no `[`),
+      // BEL/ST-terminated string sequences (OSC/DCS/PM/APC), and `ESC ( B`-
+      // style two-byte designations - so their parameter bytes leave no
+      // `[31m`-style residue. Then replace every remaining control or format
+      // character (C0, DEL, C1, bidi and invisible format characters) with a
+      // space: deleting them outright would fuse adjacent tokens, and a raw
+      // control byte makes `gh pr diff` refuse to render the PR and can
+      // corrupt terminal output.
+      .replace(/(?:\u001b\[|\u009b)[0-9;:<=>?]*[ -/]*[@-~]/g, ' ')
+      .replace(
+        /(?:\u001b[\]P^_]|[\u0090\u009d\u009e\u009f])[^\u0007]*?(?:\u0007|\u001b\\|\u009c|$)/g,
+        ' ',
+      )
+      .replace(/\u001b[ -/]*[@-~]/g, ' ')
+      .replace(
+        /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200e-\u200f\u202a-\u202e\u2066-\u206f\ufeff]/g,
+        ' ',
+      )
       .replace(/`/g, "'")
-      // Keep the comment's inner text instead of deleting it: tracker-comment
-      // markers like `<!-- pm-merge-policy-refusal pr=N head=sha -->` are part of
-      // the dedupe contract an executor implements from, and must survive rendering.
-      // Padding keeps mid-sentence comments from fusing with neighboring words.
-      .replace(/<!--\s*([\s\S]*?)\s*-->/g, ' $1 ')
-      // Neutralize residual comment delimiters: a nested or unterminated `<!--`
-      // in PR-derived text would otherwise survive the unwrap above and hide
-      // the rest of the rendered line as a live HTML comment on GitHub.
-      .replace(/<!--/g, '<!- -')
-      .replace(/-->/g, '- ->')
+      // Render HTML comments in neutralized form instead of unwrapping them:
+      // tracker-comment markers like `<!-- pm-merge-policy-refusal pr=N
+      // head=sha -->` are part of the dedupe contract an executor implements
+      // from, so the delimiters must stay visible in the artifact, and a
+      // neutralized `<!- -`/`- ->` can never re-open a live comment on GitHub
+      // (a nested or unterminated `<!--` in PR-derived text would otherwise
+      // hide the rest of the rendered line). Padding keeps mid-sentence
+      // comments from fusing with neighboring words.
+      .replace(/<!--/g, ' <!- - ')
+      .replace(/-->/g, ' - -> ')
       .replace(/\s+/g, ' ')
       .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
       .trim()
