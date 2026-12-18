@@ -3540,13 +3540,16 @@ function applyMerge(action, options) {
     const runLink = /^\d+$/.test(run ?? '')
       ? `\n\nhttps://github.com/${tracker.repository}/actions/runs/${run}`
       : '';
-    gh([
-      'issue',
-      'comment',
-      String(tracker.issue),
-      '--body',
-      `Project Manager deferred PR #${action.number}: GitHub refused the merge under the base branch policy. Head: \`${context.headSha}\`.${runLink}`,
-    ]);
+    gh(
+      [
+        'issue',
+        'comment',
+        String(tracker.issue),
+        '--body',
+        `Project Manager deferred PR #${action.number}: GitHub refused the merge under the base branch policy. Head: \`${context.headSha}\`.${runLink}`,
+      ],
+      { dryRun: options.dryRun },
+    );
     // Persist only after the tracker is notified, so a failed comment is
     // retried on the next run instead of being skipped by the refusal state.
     applyAction(context, options);
