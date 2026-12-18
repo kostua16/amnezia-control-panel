@@ -3440,7 +3440,12 @@ function findTrustedComment(repository, number, matches) {
   // A null or primitive entry means a partial payload: treat it as a failed
   // lookup rather than crashing or reading as "no comment yet".
   const comments = commentPages.flat();
-  if (comments.some((comment) => !comment || typeof comment !== 'object')) {
+  if (
+    comments.some(
+      (comment) =>
+        !comment || typeof comment !== 'object' || Array.isArray(comment),
+    )
+  ) {
     return undefined;
   }
   return (

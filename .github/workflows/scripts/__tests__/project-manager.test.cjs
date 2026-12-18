@@ -3219,7 +3219,7 @@ test(
 );
 
 test(
-  'PM-tracker-comment: finds the marker on an older comment on a later page',
+  'PM-tracker-comment: finds an older marker comment behind newer unrelated comments on a later page',
   { skip: skipNonPosix },
   (t) => {
     const { candidate, plan, apply } = policyRefusalFixture(t);
