@@ -18,6 +18,7 @@ const {
   deriveCheckStatusFromPrChecks,
   deriveCheckStatusFromRollup,
   firstKnownCheckStatus,
+  mergePolicyFingerprint,
   detectPrProducingWorkflows,
   duplicateAutomationPrActions,
   parseFixReviewSummaryComment,
@@ -2332,6 +2333,7 @@ function policyRefusalFixture(t) {
         'const args = process.argv.slice(2);',
         "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
         "if (args[0] === 'api' && !args.includes('PATCH')) console.log(JSON.stringify([[{ id: 177, body: '<!-- project-manager-pr-state -->' }]]));",
+        "if (args[0] === 'issue' && process.env.TEST_FAIL_ISSUE) { console.error('issue comment failed'); process.exit(1); }",
         "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
       ].join('\n'),
     { mode: 0o755 },
@@ -2582,4 +2584,37 @@ test('PM-policy-refusal: refusal outside a configured tracker persists state but
         .some((arg) => arg.includes('- Last action: merge-policy-refused')),
     );
   }
+});
+
+test('PM-policy-refusal: failed tracker comment leaves the refusal unpersisted so it is retried', (t) => {
+  const { candidate, plan, apply } = policyRefusalFixture(t);
+  plan([candidate]);
+  const result = apply(exactPolicyRefusal, undefined, {
+    TEST_FAIL_ISSUE: '1',
+  });
+  assert.notEqual(result.status, 0);
+  assert.ok(
+    result.calls.some(
+      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+    ),
+  );
+  assert.ok(
+    !result.calls
+      .flat()
+      .some((arg) => arg.includes('- Last action: merge-policy-refused')),
+  );
+});
+
+test('PM-policy-refusal: fingerprint changes with alignment mode and merge evidence', () => {
+  const pr = readyPr({
+    number: 1269,
+    labels: ['flow/manual-only'],
+    files: [{ path: 'docs/example.md' }],
+    projectManagerState: { headSha: 'abc123', readySince: READY_9H },
+  });
+  const base = mergePolicyFingerprint(pr, '', 'enforce');
+  assert.match(base, /^[a-f0-9]{64}$/);
+  assert.equal(mergePolicyFingerprint(pr, '', 'enforce'), base);
+  assert.notEqual(mergePolicyFingerprint(pr, '', 'off'), base);
+  assert.notEqual(mergePolicyFingerprint(pr, '2', 'enforce'), base);
 });

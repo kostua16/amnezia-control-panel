@@ -1738,7 +1738,7 @@ function duplicateAutomationPrActions(prs, now) {
 
 // Do not hash the PR's updatedAt, run ID, or comments: the manager itself
 // changes those on a refusal. Only reconsider on meaningful merge evidence.
-function mergePolicyFingerprint(pr, revision = '') {
+function mergePolicyFingerprint(pr, revision = '', alignmentMode = '') {
   const head = pr.headRefOid ?? pr.headSha;
   if (!head) return '';
   const checks = checkStatus(pr);
@@ -1772,6 +1772,7 @@ function mergePolicyFingerprint(pr, revision = '') {
         [...(checks.missing ?? [])].sort(),
         reviews,
         revision,
+        alignmentMode,
       ]),
     )
     .digest('hex');
@@ -2052,7 +2053,11 @@ function decidePrAction(pr, options = {}) {
   }
 
   const policyFingerprint = isManualOnly(pr)
-    ? mergePolicyFingerprint(pr, options.mergePolicyRevision)
+    ? mergePolicyFingerprint(
+        pr,
+        options.mergePolicyRevision,
+        alignmentModeOf(options),
+      )
     : '';
   if (policyFingerprint && state.mergePolicyRefusal === policyFingerprint) {
     return withReadyState;
@@ -2119,7 +2124,11 @@ function noActionReason(pr, decision, state, now, options = {}) {
     isManualOnly(pr) &&
     state.mergePolicyRefusal &&
     state.mergePolicyRefusal ===
-      mergePolicyFingerprint(pr, options.mergePolicyRevision)
+      mergePolicyFingerprint(
+        pr,
+        options.mergePolicyRevision,
+        alignmentModeOf(options),
+      )
   ) {
     return 'Unchanged manual-only PR previously refused by the base branch policy; no paid review.';
   }
@@ -3265,7 +3274,7 @@ function collectSnapshot(options = {}) {
     '--limit',
     '100',
     '--json',
-    'number,title,url,state,mergedAt,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,labels,mergeable,autoMergeRequest,updatedAt,createdAt',
+    'number,title,url,state,mergedAt,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,labels,mergeable,mergeStateStatus,autoMergeRequest,updatedAt,createdAt',
   ]);
   const issues = ghJson([
     'issue',
@@ -3451,13 +3460,14 @@ function applyMerge(action, options) {
     // Persist the refusal, never the merge-success state. New failures still
     // reach the normal reporter. Only incidents listed in policy.json have a
     // tracking issue.
-    applyAction(context, options);
     const tracker = findMergePolicyTracker(
       process.env.GITHUB_REPOSITORY,
       action.number,
     );
-    if (!tracker) throw error;
-    options.policyDeferred.add(action.number);
+    if (!tracker) {
+      applyAction(context, options);
+      throw error;
+    }
     const run = process.env.GITHUB_RUN_ID;
     const runLink = /^\d+$/.test(run ?? '')
       ? `\n\nhttps://github.com/${tracker.repository}/actions/runs/${run}`
@@ -3469,6 +3479,10 @@ function applyMerge(action, options) {
       '--body',
       `Project Manager deferred PR #${action.number}: GitHub refused the merge under the base branch policy. Head: \`${context.headSha}\`.${runLink}`,
     ]);
+    // Persist only after the tracker is notified, so a failed comment is
+    // retried on the next run instead of being skipped by the refusal state.
+    applyAction(context, options);
+    options.policyDeferred.add(action.number);
     console.warn(
       `Project Manager: branch policy refused PR #${action.number}; deferred and recorded on #${tracker.issue}.`,
     );
@@ -3701,6 +3715,7 @@ module.exports = {
   findMergePolicyTracker,
   firstKnownCheckStatus,
   hasMaintainerRejection,
+  mergePolicyFingerprint,
   hydrateSnapshot,
   latestRebaseNoop,
   lowLoadEligibleEntries,
