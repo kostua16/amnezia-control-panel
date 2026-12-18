@@ -2332,7 +2332,7 @@ function policyRefusalFixture(t) {
         "const fs = require('node:fs');",
         'const args = process.argv.slice(2);',
         "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
-        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(JSON.stringify([[{ id: 177, body: '<!-- project-manager-pr-state -->' }]]));",
+        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, body: '<!-- project-manager-pr-state -->' }]]));",
         "if (args[0] === 'issue' && process.env.TEST_FAIL_ISSUE) { console.error('issue comment failed'); process.exit(1); }",
         "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
       ].join('\n'),
@@ -2413,122 +2413,140 @@ function policyRefusalFixture(t) {
 const exactPolicyRefusal =
   'X Pull request kostua16/amnezia-control-panel#1269 is not mergeable: the base branch policy prohibits the merge.';
 
-test('PM-policy-refusal: persist known refusal, continue the queue, skip unchanged paid review', (t) => {
-  const { candidate, plan, apply } = policyRefusalFixture(t);
-  assert.match(plan([candidate]), /review_pr_number=1269/);
-  const result = apply(exactPolicyRefusal, {
-    type: 'dispatch-workflow',
-    workflow: 'pr-finalizer.yml',
-    ref: 'main',
-    inputs: { pr_number: '73' },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.ok(
-    result.calls.some(
-      (args) =>
-        args.join(' ') === 'pr merge 1269 --squash --match-head-commit abc123',
-    ),
-  );
-  const trackerComment = result.calls.find(
-    (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
-  );
-  assert.ok(trackerComment);
-  const trackerBody = trackerComment[trackerComment.indexOf('--body') + 1];
-  assert.match(trackerBody, /deferred PR #1269:/);
-  assert.match(trackerBody, /Head: `abc123`/);
-  assert.ok(
-    trackerBody.endsWith(
-      'https://github.com/kostua16/amnezia-control-panel/actions/runs/50252684685',
-    ),
-  );
-  assert.ok(
-    result.calls.some((args) => args.slice(0, 2).join(' ') === 'workflow run'),
-  );
-  assert.ok(
-    !result.calls.some((args) =>
-      ['issue create', 'workflow run triage.yml'].some((prefix) =>
-        args.join(' ').startsWith(prefix),
+// The extensionless `gh` shim resolves through its POSIX shebang; Windows
+// CreateProcess cannot run it (and PATH lookup would fall back to the real
+// gh), so the subprocess-backed tests are skipped on non-POSIX hosts.
+const skipNonPosix = process.platform === 'win32';
+
+test(
+  'PM-policy-refusal: persist known refusal, continue the queue, skip unchanged paid review',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    assert.match(plan([candidate]), /review_pr_number=1269/);
+    const result = apply(exactPolicyRefusal, {
+      type: 'dispatch-workflow',
+      workflow: 'pr-finalizer.yml',
+      ref: 'main',
+      inputs: { pr_number: '73' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(
+      result.calls.some(
+        (args) =>
+          args.join(' ') ===
+          'pr merge 1269 --squash --match-head-commit abc123',
       ),
-    ),
-  );
-  const patches = result.calls.flatMap((args) =>
-    args.filter(
-      (arg) =>
-        arg.startsWith('body=') &&
-        arg.includes('<!-- project-manager-pr-state -->'),
-    ),
-  );
-  const refusalBody = patches.find((arg) =>
-    arg.includes('- Last action: merge-policy-refused'),
-  );
-  const state = parseStateComment(refusalBody);
-  assert.match(state.mergePolicyRefusal, /^[a-f0-9]{64}$/);
-  assert.equal(state.directMergeReview, 'not-run');
-  assert.ok(
-    !patches.some((arg) => arg.includes('- Direct merge review: merge')),
-  );
-
-  const unchanged = {
-    ...candidate,
-    projectManagerState: state,
-    updatedAt: '2026-07-01T10:16:00.000Z',
-    comments: [{ body: 'unrelated new comment' }],
-    labels: [...candidate.labels].reverse(),
-  };
-  assert.match(plan([unchanged]), /review_required=false/);
-  assert.match(
-    plan([unchanged, { ...candidate, number: 1270 }]),
-    /review_pr_number=1270/,
-  );
-  assert.match(
-    plan([{ ...unchanged, headRefOid: 'def456' }]),
-    /review_pr_number=1269/,
-  );
-  assert.match(
-    plan([{ ...unchanged, mergeStateStatus: 'CLEAN' }]),
-    /review_pr_number=1269/,
-  );
-  assert.match(
-    plan([
-      {
-        ...unchanged,
-        reviews: [
-          {
-            state: 'APPROVED',
-            authorAssociation: 'OWNER',
-            submittedAt: NOW,
-            commit: { oid: 'abc123' },
-          },
-        ],
-      },
-    ]),
-    /review_pr_number=1269/,
-  );
-  assert.match(
-    plan([unchanged], { PM_MERGE_POLICY_REVISION: '2' }),
-    /review_pr_number=1269/,
-  );
-});
-
-test('PM-policy-refusal: other terminal errors stay failures for the ordinary reporter', (t) => {
-  const { candidate, plan, apply } = policyRefusalFixture(t);
-  plan([candidate]);
-  for (const error of [
-    'HTTP 503',
-    exactPolicyRefusal.replace('#1269', '#1270'),
-  ]) {
-    const result = apply(error);
-    assert.notEqual(result.status, 0);
+    );
+    const trackerComment = result.calls.find(
+      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+    );
+    assert.ok(trackerComment);
+    const trackerBody = trackerComment[trackerComment.indexOf('--body') + 1];
+    assert.match(trackerBody, /deferred PR #1269:/);
+    assert.match(trackerBody, /Head: `abc123`/);
     assert.ok(
-      !result.calls.some((args) => args.join(' ').startsWith('issue comment')),
+      trackerBody.endsWith(
+        'https://github.com/kostua16/amnezia-control-panel/actions/runs/50252684685',
+      ),
     );
     assert.ok(
-      !result.calls
-        .flat()
-        .some((arg) => arg.includes('Last action: merge-policy-refused')),
+      result.calls.some(
+        (args) => args.slice(0, 2).join(' ') === 'workflow run',
+      ),
     );
-  }
-});
+    assert.ok(
+      !result.calls.some((args) =>
+        ['issue create', 'workflow run triage.yml'].some((prefix) =>
+          args.join(' ').startsWith(prefix),
+        ),
+      ),
+    );
+    const patches = result.calls.flatMap((args) =>
+      args.filter(
+        (arg) =>
+          arg.startsWith('body=') &&
+          arg.includes('<!-- project-manager-pr-state -->'),
+      ),
+    );
+    const refusalBody = patches.find((arg) =>
+      arg.includes('- Last action: merge-policy-refused'),
+    );
+    const state = parseStateComment(refusalBody);
+    assert.match(state.mergePolicyRefusal, /^[a-f0-9]{64}$/);
+    assert.equal(state.directMergeReview, 'not-run');
+    assert.ok(
+      !patches.some((arg) => arg.includes('- Direct merge review: merge')),
+    );
+
+    const unchanged = {
+      ...candidate,
+      projectManagerState: state,
+      updatedAt: '2026-07-01T10:16:00.000Z',
+      comments: [{ body: 'unrelated new comment' }],
+      labels: [...candidate.labels].reverse(),
+    };
+    assert.match(plan([unchanged]), /review_required=false/);
+    assert.match(
+      plan([unchanged, { ...candidate, number: 1270 }]),
+      /review_pr_number=1270/,
+    );
+    assert.match(
+      plan([{ ...unchanged, headRefOid: 'def456' }]),
+      /review_pr_number=1269/,
+    );
+    assert.match(
+      plan([{ ...unchanged, mergeStateStatus: 'CLEAN' }]),
+      /review_pr_number=1269/,
+    );
+    assert.match(
+      plan([
+        {
+          ...unchanged,
+          reviews: [
+            {
+              state: 'APPROVED',
+              authorAssociation: 'OWNER',
+              submittedAt: NOW,
+              commit: { oid: 'abc123' },
+            },
+          ],
+        },
+      ]),
+      /review_pr_number=1269/,
+    );
+    assert.match(
+      plan([unchanged], { PM_MERGE_POLICY_REVISION: '2' }),
+      /review_pr_number=1269/,
+    );
+  },
+);
+
+test(
+  'PM-policy-refusal: other terminal errors stay failures for the ordinary reporter',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    for (const error of [
+      'HTTP 503',
+      exactPolicyRefusal.replace('#1269', '#1270'),
+    ]) {
+      const result = apply(error);
+      assert.notEqual(result.status, 0);
+      assert.ok(
+        !result.calls.some((args) =>
+          args.join(' ').startsWith('issue comment'),
+        ),
+      );
+      assert.ok(
+        !result.calls
+          .flat()
+          .some((arg) => arg.includes('Last action: merge-policy-refused')),
+      );
+    }
+  },
+);
 
 test('PM-policy-refusal: tracker lookup is exact on repository and PR number', () => {
   const trackers = [{ repository: 'o/r', pr: 7, issue: 70 }];
@@ -2537,7 +2555,7 @@ test('PM-policy-refusal: tracker lookup is exact on repository and PR number', (
   assert.equal(findMergePolicyTracker('o/r', 8, trackers), null);
   assert.equal(findMergePolicyTracker(undefined, 7, trackers), null);
   assert.equal(findMergePolicyTracker('o/r', 7, []), null);
-  assert.equal(findMergePolicyTracker('o/r', 7, undefined)?.issue, undefined);
+  assert.equal(findMergePolicyTracker('o/r', 7, null), null);
 });
 
 test('PM-policy-refusal: malformed tracker entries are ignored', () => {
@@ -2566,44 +2584,54 @@ test('PM-policy-refusal: policy.json lists the confirmed #1269 incident', () => 
   );
 });
 
-test('PM-policy-refusal: refusal outside a configured tracker persists state but is still reported', (t) => {
-  const { candidate, plan, apply } = policyRefusalFixture(t);
-  plan([candidate]);
-  for (const env of [
-    { GITHUB_REPOSITORY: 'someone-else/amnezia-control-panel' },
-    { GITHUB_REPOSITORY: '' },
-  ]) {
-    const result = apply(exactPolicyRefusal, undefined, env);
+test(
+  'PM-policy-refusal: refusal outside a configured tracker persists state but is still reported',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    for (const env of [
+      { GITHUB_REPOSITORY: 'someone-else/amnezia-control-panel' },
+      { GITHUB_REPOSITORY: '' },
+    ]) {
+      const result = apply(exactPolicyRefusal, undefined, env);
+      assert.notEqual(result.status, 0);
+      assert.ok(
+        !result.calls.some((args) =>
+          args.join(' ').startsWith('issue comment'),
+        ),
+      );
+      assert.ok(
+        result.calls
+          .flat()
+          .some((arg) => arg.includes('- Last action: merge-policy-refused')),
+      );
+    }
+  },
+);
+
+test(
+  'PM-policy-refusal: failed tracker comment leaves the refusal unpersisted so it is retried',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_ISSUE: '1',
+    });
     assert.notEqual(result.status, 0);
     assert.ok(
-      !result.calls.some((args) => args.join(' ').startsWith('issue comment')),
+      result.calls.some(
+        (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+      ),
     );
     assert.ok(
-      result.calls
+      !result.calls
         .flat()
         .some((arg) => arg.includes('- Last action: merge-policy-refused')),
     );
-  }
-});
-
-test('PM-policy-refusal: failed tracker comment leaves the refusal unpersisted so it is retried', (t) => {
-  const { candidate, plan, apply } = policyRefusalFixture(t);
-  plan([candidate]);
-  const result = apply(exactPolicyRefusal, undefined, {
-    TEST_FAIL_ISSUE: '1',
-  });
-  assert.notEqual(result.status, 0);
-  assert.ok(
-    result.calls.some(
-      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
-    ),
-  );
-  assert.ok(
-    !result.calls
-      .flat()
-      .some((arg) => arg.includes('- Last action: merge-policy-refused')),
-  );
-});
+  },
+);
 
 test('PM-policy-refusal: fingerprint changes with alignment mode and merge evidence', () => {
   const pr = readyPr({
@@ -2618,3 +2646,75 @@ test('PM-policy-refusal: fingerprint changes with alignment mode and merge evide
   assert.notEqual(mergePolicyFingerprint(pr, '', 'off'), base);
   assert.notEqual(mergePolicyFingerprint(pr, '2', 'enforce'), base);
 });
+
+test('PM-policy-refusal: changed merge evidence clears the stored refusal on the next patch', () => {
+  const candidate = readyPr({
+    number: 1269,
+    labels: ['flow/manual-only', 'ai-review-passed', 'security-review-passed'],
+    files: [{ path: 'docs/example.md' }],
+    projectManagerState: { headSha: 'abc123', readySince: READY_9H },
+  });
+  const options = { now: NOW, alignmentMode: 'off', mergePolicyRevision: '' };
+  const refused = {
+    ...candidate,
+    projectManagerState: {
+      ...candidate.projectManagerState,
+      mergePolicyRefusal: mergePolicyFingerprint(candidate, '', 'off'),
+    },
+  };
+  const decision = decidePrAction(
+    { ...refused, mergeStateStatus: 'CLEAN' },
+    options,
+  );
+  assert.equal(decision?.type, 'direct-merge-review-required');
+  assert.equal(decision.statePatch.state.lastAction, 'direct-merge');
+  assert.equal(decision.statePatch.state.mergePolicyRefusal, '');
+});
+
+test(
+  'PM-policy-refusal: deferral skips only the merge-success patch, later state writes apply',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, {
+      type: 'upsert-pr-state',
+      number: 1269,
+      state: { lastAction: 'duplicate-flag', duplicateFlaggedAt: NOW },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: direct-merge')),
+    );
+    assert.ok(
+      result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: duplicate-flag')),
+    );
+  },
+);
+
+test(
+  'PM-policy-refusal: malformed comment lookup skips the state upsert without crashing',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_API_OBJECT: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(
+      result.calls.some(
+        (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+      ),
+    );
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('<!-- project-manager-pr-state -->')),
+    );
+  },
+);

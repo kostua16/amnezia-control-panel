@@ -1803,6 +1803,24 @@ function decidePrAction(pr, options = {}) {
   if (!isOpenPr(pr)) return null;
   const state = normalizeState(pr);
   const readySince = readySinceFor(pr, state, now);
+  const policyFingerprint = isManualOnly(pr)
+    ? mergePolicyFingerprint(
+        pr,
+        options.mergePolicyRevision,
+        alignmentModeOf(options),
+      )
+    : '';
+  // A stored refusal only describes the merge evidence it fingerprinted.
+  // Once the evidence differs, drop it so the next persisted state patch
+  // clears the stale fingerprint instead of carrying it forward (where it
+  // would re-suppress the PR if the evidence ever reverts to the refused
+  // state without a fresh refusal).
+  if (
+    state.mergePolicyRefusal &&
+    state.mergePolicyRefusal !== policyFingerprint
+  ) {
+    state.mergePolicyRefusal = '';
+  }
   const withReadyState =
     readySince !== state.readySince
       ? makeStatePatch(pr, state, 'ready', now, { readySince })
@@ -2052,13 +2070,6 @@ function decidePrAction(pr, options = {}) {
     if (stalled) return stalled;
   }
 
-  const policyFingerprint = isManualOnly(pr)
-    ? mergePolicyFingerprint(
-        pr,
-        options.mergePolicyRevision,
-        alignmentModeOf(options),
-      )
-    : '';
   if (policyFingerprint && state.mergePolicyRefusal === policyFingerprint) {
     return withReadyState;
   }
@@ -3388,7 +3399,18 @@ function upsertPrStateComment(number, body, options = {}) {
     ],
     [],
   );
-  const existing = sortNewest(commentPages.flat()).find((comment) =>
+  // A non-array payload (e.g. an API error object parsed from stdout on a
+  // non-zero exit) means the lookup failed; skip this upsert instead of
+  // crashing the apply phase or posting a duplicate state comment. The next
+  // run retries the upsert.
+  const comments = Array.isArray(commentPages) ? commentPages.flat() : null;
+  if (!comments) {
+    console.warn(
+      `project-manager: skipping state upsert for PR #${number}; comment lookup returned no pages.`,
+    );
+    return;
+  }
+  const existing = sortNewest(comments).find((comment) =>
     String(comment.body ?? '').includes(STATE_MARKER),
   );
 
@@ -3558,7 +3580,9 @@ function applyAction(action, options = {}) {
   }
 
   if (action.type === 'upsert-pr-state') {
-    if (options.policyDeferred?.has(action.number)) return;
+    // Skip exactly the merge-success patch that follows a deferred refusal;
+    // later state writes for the same PR (e.g. duplicate-flag) still apply.
+    if (options.policyDeferred?.delete(action.number)) return;
     upsertPrStateComment(action.number, renderStateBody(action.state), {
       dryRun,
     });
