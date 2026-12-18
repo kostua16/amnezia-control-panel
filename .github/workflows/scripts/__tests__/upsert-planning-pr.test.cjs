@@ -6,8 +6,13 @@ const { escapeInline, renderQuickPlan } = require('../upsert-planning-pr.cjs');
 
 function hasControlBytes(value) {
   return [...value].some((ch) => {
-    const code = ch.charCodeAt(0);
-    return (code < 0x20 && !' \t\n\r'.includes(ch)) || code === 0x7f;
+    const code = ch.codePointAt(0);
+    return (
+      (code < 0x20 && !' \t\n\r'.includes(ch)) ||
+      (code >= 0x7f && code <= 0x9f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    );
   });
 }
 
@@ -16,10 +21,23 @@ function hasControlBytes(value) {
  * control bytes (a lone ESC makes `gh pr diff` refuse to render the PR and
  * can trigger terminal escape handling when maintainers display the file).
  */
-test('escapeInline strips terminal control bytes including ESC', () => {
+test('escapeInline removes ANSI sequences whole, leaving no parameter residue', () => {
   const output = escapeInline('Strip \x1b[31mcolored\x1b[0m stderr lines');
 
-  assert.match(output, /Strip \[31mcolored\[0m stderr lines/);
+  assert.equal(output, 'Strip colored stderr lines');
+  assert.equal(hasControlBytes(output), false);
+});
+
+test('escapeInline separates tokens instead of fusing them on control bytes', () => {
+  assert.equal(escapeInline('foo' + String.fromCharCode(0) + 'bar'), 'foo bar');
+});
+
+test('escapeInline strips C1 and bidi controls as separators', () => {
+  const output = escapeInline(
+    'x' + String.fromCharCode(0x202e) + 'y' + String.fromCharCode(0x9b) + 'z',
+  );
+
+  assert.equal(output, 'x y z');
   assert.equal(hasControlBytes(output), false);
 });
 
@@ -39,6 +57,11 @@ test('escapeInline keeps mid-sentence comments from fusing words', () => {
     escapeInline('before<!-- hidden -->after'),
     'before hidden after',
   );
+});
+
+test('escapeInline neutralizes nested and unclosed comment delimiters', () => {
+  assert.equal(escapeInline('foo<!-- <!-- -->bar'), 'foo <!- - bar');
+  assert.equal(escapeInline('trailing <!-- oops'), 'trailing <!- - oops');
 });
 
 test('renderQuickPlan keeps the marker contract and drops control bytes', () => {
