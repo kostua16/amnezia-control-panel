@@ -193,12 +193,21 @@ function summarizePhaseSuggestions(phaseSuggestions, sourcePrNumber) {
 }
 
 function escapeInline(value) {
-  return String(value ?? '')
-    .replace(/\s+/g, ' ')
-    .replace(/`/g, "'")
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .trim();
+  return (
+    String(value ?? '')
+      // Drop terminal control bytes (ESC etc.) before anything else: a raw ESC
+      // makes `gh pr diff` refuse to render the PR and can corrupt terminal output.
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+      .replace(/`/g, "'")
+      // Keep the comment's inner text instead of deleting it: tracker-comment
+      // markers like `<!-- pm-merge-policy-refusal pr=N head=sha -->` are part of
+      // the dedupe contract an executor implements from, and must survive rendering.
+      // Padding keeps mid-sentence comments from fusing with neighboring words.
+      .replace(/<!--\s*([\s\S]*?)\s*-->/g, ' $1 ')
+      .replace(/\s+/g, ' ')
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .trim()
+  );
 }
 
 function validateQuickTask(task, index) {
