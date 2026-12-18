@@ -2336,6 +2336,7 @@ function policyRefusalFixture(t) {
         "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
         "if (args[0] === 'api' && !args.includes('PATCH') && process.env.TEST_FAIL_LOOKUP) { console.error('lookup failed'); process.exit(1); }",
         "if (args[0] === 'api' && !args.includes('PATCH')) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, user: { login: 'kostua16' }, body: '<!-- project-manager-pr-state -->' }]]));",
+        "if (args[0] === 'api' && args.includes('PATCH') && process.env.TEST_FAIL_PATCH) { console.error('state write failed'); process.exit(1); }",
         "if (args[0] === 'issue' && process.env.TEST_FAIL_ISSUE) { console.error('issue comment failed'); process.exit(1); }",
         "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
       ].join('\n'),
@@ -2610,6 +2611,22 @@ test(
           .some((arg) => arg.includes('- Last action: merge-policy-refused')),
       );
     }
+  },
+);
+
+test(
+  'PM-policy-refusal: failed state write outside a tracker still reports the policy refusal',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      GITHUB_REPOSITORY: 'someone-else/amnezia-control-panel',
+      TEST_FAIL_PATCH: '1',
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /base branch policy prohibits the merge/);
+    assert.match(result.stderr, /could not persist the merge-policy refusal/);
   },
 );
 

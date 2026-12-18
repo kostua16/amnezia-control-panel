@@ -3533,7 +3533,15 @@ function applyMerge(action, options) {
       action.number,
     );
     if (!tracker) {
-      applyAction(context, options);
+      // A failed state write must not mask the policy refusal that failed
+      // the run; the refusal is simply retried next run.
+      try {
+        applyAction(context, options);
+      } catch (persistError) {
+        console.warn(
+          `Project Manager: could not persist the merge-policy refusal for PR #${action.number}: ${persistError.message}`,
+        );
+      }
       throw error;
     }
     const run = process.env.GITHUB_RUN_ID;
