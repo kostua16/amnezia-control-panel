@@ -63,25 +63,27 @@ const MAX_FIX_REVIEW_ROUNDS = Number(
 // instead of trusting every commenter.
 const normalizeLogin = (login) =>
   String(login ?? '')
+    .trim()
     .replace(/\[bot\]$/i, '')
     .toLowerCase();
-const configuredStateAuthors = Array.isArray(
-  PM_ALIGNMENT_POLICY.trustedStateAuthors,
+// Normalize before deciding whether the policy list is usable, so entries
+// such as "[bot]" cannot leave an empty list without the fallback.
+const configuredStateAuthors = (
+  Array.isArray(PM_ALIGNMENT_POLICY.trustedStateAuthors)
+    ? PM_ALIGNMENT_POLICY.trustedStateAuthors
+    : []
 )
-  ? PM_ALIGNMENT_POLICY.trustedStateAuthors.filter(
-      (login) => typeof login === 'string' && login.trim(),
-    )
-  : [];
-const TRUSTED_STATE_AUTHORS = (
+  .map(normalizeLogin)
+  .filter(Boolean);
+const TRUSTED_STATE_AUTHORS =
   configuredStateAuthors.length > 0
     ? configuredStateAuthors
     : [
         'github-actions',
         String(process.env.GITHUB_REPOSITORY ?? '').split('/')[0],
       ]
-)
-  .map(normalizeLogin)
-  .filter(Boolean);
+        .map(normalizeLogin)
+        .filter(Boolean);
 const MERGE_POLICY_REFUSAL_TRACKERS =
   PM_ALIGNMENT_POLICY.mergePolicyRefusalTrackers ?? [];
 const PROTECTED_MERGE_AUTHORITY_PATHS =
