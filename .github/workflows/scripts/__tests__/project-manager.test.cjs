@@ -2964,7 +2964,7 @@ test('PM-merge-pin: every merge-capable action carries the evaluated head', () =
 
 const pmCli = path.resolve(__dirname, '../project-manager.cjs');
 
-function dryRunApply(t, actions, review) {
+function dryRunApply(t, actions, review, { expectFailure = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-pin-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const planFile = path.join(dir, 'plan.json');
@@ -2982,17 +2982,20 @@ function dryRunApply(t, actions, review) {
     ],
     { encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: '' } },
   );
+  if (expectFailure) return result;
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
 }
 
 test('PM-merge-pin: apply pins the merge to the head carried by the action', (t) => {
   const merge = { decision: 'merge', reason: 'safe' };
-  // Unpinned legacy action shapes still merge without the flag.
-  assert.match(
-    dryRunApply(t, [{ type: 'merge-pr', number: 42 }], merge),
-    /\[dry-run\] gh pr merge 42 --squash\r?\n/,
-  );
+  // A merge action without the evaluated head is refused, never run unpinned.
+  const unpinned = dryRunApply(t, [{ type: 'merge-pr', number: 42 }], merge, {
+    expectFailure: true,
+  });
+  assert.notEqual(unpinned.status, 0);
+  assert.match(unpinned.stderr, /without the evaluated head SHA/);
+  assert.doesNotMatch(unpinned.stdout, /gh pr merge/);
   for (const type of ['merge-pr', 'review-approved-merge']) {
     assert.match(
       dryRunApply(t, [{ type, number: 42, headSha: 'abc123' }], merge),
@@ -3030,6 +3033,8 @@ test('PM-merge-pin: a live merge verdict on a stalled non-manual PR merges pinne
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const stateFile = path.join(dir, 'snapshot.json');
   const planFile = path.join(dir, 'plan.json');
+  const outputFile = path.join(dir, 'outputs.txt');
+  fs.writeFileSync(outputFile, '');
   fs.writeFileSync(
     stateFile,
     JSON.stringify({
@@ -3054,6 +3059,8 @@ test('PM-merge-pin: a live merge verdict on a stalled non-manual PR merges pinne
       NOW,
       '--plan-file',
       planFile,
+      '--github-output',
+      outputFile,
     ],
     { encoding: 'utf8', env },
   );
@@ -3124,6 +3131,12 @@ test(
         .flat()
         .some((arg) => arg.includes('Last action: merge-policy-refused')),
     );
+    // No merge happened, so no merge-flow state may claim one.
+    assert.ok(
+      !result.calls
+        .flat()
+        .some((arg) => arg.includes('- Last action: direct-merge')),
+    );
   },
 );
 
@@ -3169,7 +3182,10 @@ test(
   (t) => {
     const { candidate, plan, apply } = policyRefusalFixture(t);
     plan([candidate]);
-    const { posts, patches } = trackerCalls(apply(exactPolicyRefusal).calls);
+    const first = apply(exactPolicyRefusal);
+    assert.equal(first.status, 0, first.stderr);
+    assertRefusalPersisted(first.calls, true);
+    const { posts, patches } = trackerCalls(first.calls);
     assert.equal(patches.length, 0);
     assert.equal(posts.length, 1);
     const body = posts[0][posts[0].indexOf('--body') + 1];

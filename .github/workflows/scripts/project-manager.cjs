@@ -3494,7 +3494,7 @@ function upsertMergePolicyRefusalComment(
   number,
   headSha,
   body,
-  options,
+  options = {},
 ) {
   const marker = `<!-- pm-merge-policy-refusal pr=${number} head=${headSha} -->`;
   const fullBody = `${marker}\n${body}`;
@@ -3516,14 +3516,21 @@ function upsertMergePolicyRefusalComment(
     patchComment(repository, existing.id, fullBody);
     return;
   }
+  if (existing === undefined) {
+    console.warn(
+      `project-manager: tracker comment lookup for #${issue} failed; posting a new comment.`,
+    );
+  }
   gh(['issue', 'comment', issue, '--body', fullBody]);
 }
 
 function isHeadMovedMergeError(error) {
-  return (
-    error?.status === 1 &&
-    /Head branch was modified/i.test(String(error.stderr ?? ''))
-  );
+  if (error?.status !== 1) return false;
+  return String(error.stderr ?? '')
+    .split(/\r?\n/)
+    .some((line) =>
+      /^(?:X\s+)?(?:GraphQL:\s*)?Head branch was modified\b/i.test(line.trim()),
+    );
 }
 
 function isTerminalMergePolicyRefusal(error, number) {
@@ -3572,8 +3579,19 @@ function applyMerge(action, options) {
   // Pin every merge to the head that was evaluated, so a push that lands
   // between planning and applying is never merged unreviewed.
   const headSha = context?.headSha || action.headSha || '';
-  const args = ['pr', 'merge', String(action.number), '--squash'];
-  if (headSha) args.push('--match-head-commit', headSha);
+  if (!headSha) {
+    throw new Error(
+      `Project Manager: refusing to merge PR #${action.number} without the evaluated head SHA.`,
+    );
+  }
+  const args = [
+    'pr',
+    'merge',
+    String(action.number),
+    '--squash',
+    '--match-head-commit',
+    headSha,
+  ];
   try {
     gh(args, { dryRun: options.dryRun });
   } catch (error) {
@@ -3583,6 +3601,8 @@ function applyMerge(action, options) {
       console.warn(
         `Project Manager: PR #${action.number} head moved before merge; skipping, the next run re-evaluates.`,
       );
+      // No merge happened, so the merge-flow state patches must not record one.
+      options.policyDeferred?.set(action.number, '');
       return;
     }
     if (
