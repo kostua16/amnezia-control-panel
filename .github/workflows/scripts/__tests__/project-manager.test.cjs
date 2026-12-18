@@ -3219,6 +3219,65 @@ test(
 );
 
 test(
+  'PM-tracker-comment: finds the marker on an older comment on a later page',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const base = { user: { login: 'kostua16' } };
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_TRACKER_COMMENTS: JSON.stringify([
+        [
+          {
+            ...base,
+            id: 9001,
+            created_at: '2026-07-01T09:00:00Z',
+            body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
+          },
+        ],
+        [
+          {
+            ...base,
+            id: 9002,
+            created_at: '2026-07-02T09:00:00Z',
+            body: 'unrelated newer comment',
+          },
+          {
+            ...base,
+            id: 9003,
+            created_at: '2026-07-03T09:00:00Z',
+            body: 'another unrelated newer comment',
+          },
+        ],
+      ]),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(posts.length, 0);
+    assert.equal(patches.length, 1);
+    assert.ok(patches[0].some((arg) => arg.includes('comments/9001')));
+  },
+);
+
+test(
+  'PM-tracker-comment: a malformed comment entry counts as a failed lookup, not as no comment',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_TRACKER_COMMENTS: JSON.stringify([[null]]),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /lookup for #\d+ failed/);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(patches.length, 0);
+    assert.equal(posts.length, 1);
+    assertRefusalPersisted(result.calls, true);
+  },
+);
+
+test(
   'PM-tracker-comment: forged, quoted, other-PR and other-head markers never match',
   { skip: skipNonPosix },
   (t) => {

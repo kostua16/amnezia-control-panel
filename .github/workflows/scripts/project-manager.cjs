@@ -3437,23 +3437,32 @@ function findTrustedComment(repository, number, matches) {
     false,
   );
   if (!Array.isArray(commentPages)) return undefined;
+  // A null or primitive entry means a partial payload: treat it as a failed
+  // lookup rather than crashing or reading as "no comment yet".
+  const comments = commentPages.flat();
+  if (comments.some((comment) => !comment || typeof comment !== 'object')) {
+    return undefined;
+  }
   return (
-    sortNewest(commentPages.flat()).find(
+    sortNewest(comments).find(
       (comment) =>
         matches(String(comment.body ?? '')) && isTrustedStateComment(comment),
     ) ?? null
   );
 }
 
-function patchComment(repository, id, body) {
-  gh([
-    'api',
-    '-X',
-    'PATCH',
-    `repos/${repository}/issues/comments/${id}`,
-    '-f',
-    `body=${body}`,
-  ]);
+function patchComment(repository, id, body, options = {}) {
+  gh(
+    [
+      'api',
+      '-X',
+      'PATCH',
+      `repos/${repository}/issues/comments/${id}`,
+      '-f',
+      `body=${body}`,
+    ],
+    { dryRun: options.dryRun },
+  );
 }
 
 function upsertPrStateComment(number, body, options = {}) {
@@ -3478,7 +3487,7 @@ function upsertPrStateComment(number, body, options = {}) {
   }
 
   if (existing?.id) {
-    patchComment(repository, existing.id, body);
+    patchComment(repository, existing.id, body, options);
     return;
   }
 
@@ -3513,8 +3522,13 @@ function upsertMergePolicyRefusalComment(
     (commentBody) => commentBody.split(/\r?\n/, 1)[0] === marker,
   );
   if (Number.isInteger(existing?.id)) {
-    patchComment(repository, existing.id, fullBody);
+    patchComment(repository, existing.id, fullBody, options);
     return;
+  }
+  if (existing) {
+    console.warn(
+      `project-manager: tracker comment for PR #${number} on #${issue} has no usable id; posting a new comment.`,
+    );
   }
   if (existing === undefined) {
     console.warn(
@@ -3885,6 +3899,7 @@ module.exports = {
   deriveCheckStatusFromRollup,
   detectPrProducingWorkflows,
   findMergePolicyTracker,
+  isHeadMovedMergeError,
   isTerminalMergePolicyRefusal,
   isTrustedStateComment,
   latestProjectManagerState,

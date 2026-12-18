@@ -4,7 +4,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { isTerminalMergePolicyRefusal } = require('../project-manager.cjs');
+const {
+  isHeadMovedMergeError,
+  isTerminalMergePolicyRefusal,
+} = require('../project-manager.cjs');
 
 const EXACT_LINE =
   'Pull request owner/repo#123 is not mergeable: the base branch policy prohibits the merge.';
@@ -77,4 +80,30 @@ test('rejects empty or undefined stderr and a null error', () => {
     false,
   );
   assert.equal(isTerminalMergePolicyRefusal(null, 123), false);
+});
+
+const HEAD_MOVED = 'Head branch was modified. Review and try the merge again.';
+
+test('head-moved matcher accepts the plain, X-prefixed and GraphQL forms', () => {
+  for (const stderr of [
+    HEAD_MOVED,
+    `X ${HEAD_MOVED}`,
+    `GraphQL: ${HEAD_MOVED}`,
+    `X GraphQL: ${HEAD_MOVED}`,
+    `gh: failed\r\n${HEAD_MOVED}\r\n`,
+    `  ${HEAD_MOVED}  `,
+  ]) {
+    assert.equal(isHeadMovedMergeError({ status: 1, stderr }), true, stderr);
+  }
+});
+
+test('head-moved matcher rejects other statuses, embedded text and empty input', () => {
+  assert.equal(isHeadMovedMergeError({ status: 2, stderr: HEAD_MOVED }), false);
+  assert.equal(
+    isHeadMovedMergeError({ status: 1, stderr: `error: ${HEAD_MOVED}` }),
+    false,
+  );
+  assert.equal(isHeadMovedMergeError({ status: 1, stderr: '' }), false);
+  assert.equal(isHeadMovedMergeError({ status: 1 }), false);
+  assert.equal(isHeadMovedMergeError(null), false);
 });
