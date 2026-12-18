@@ -2334,8 +2334,14 @@ function policyRefusalFixture(t) {
         "const fs = require('node:fs');",
         'const args = process.argv.slice(2);',
         "fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify(args) + '\\n');",
-        "if (args[0] === 'api' && !args.includes('PATCH') && process.env.TEST_FAIL_LOOKUP) { console.error('lookup failed'); process.exit(1); }",
-        "if (args[0] === 'api' && !args.includes('PATCH')) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, user: { login: 'kostua16' }, body: '<!-- project-manager-pr-state -->' }]]));",
+        "const isGet = args[0] === 'api' && !args.includes('PATCH');",
+        "const trackerGet = isGet && String(args[1]).includes('/issues/1305/comments');",
+        "const prGet = isGet && String(args[1]).includes('/issues/1269/comments');",
+        "if (isGet && process.env.TEST_FAIL_LOOKUP) { console.error('lookup failed'); process.exit(1); }",
+        "if (trackerGet && process.env.TEST_FAIL_TRACKER_LOOKUP) { console.error('tracker lookup failed'); process.exit(1); }",
+        "if (prGet && process.env.TEST_FAIL_LOOKUP_ONCE && !fs.existsSync(process.env.TEST_FAIL_LOOKUP_ONCE)) { fs.writeFileSync(process.env.TEST_FAIL_LOOKUP_ONCE, '1'); console.error('lookup failed once'); process.exit(1); }",
+        "if (trackerGet) console.log(process.env.TEST_TRACKER_COMMENTS || '[[]]');",
+        "else if (isGet) console.log(process.env.TEST_API_OBJECT ? JSON.stringify({ message: 'Not Found' }) : JSON.stringify([[{ id: 177, user: { login: 'kostua16' }, body: '<!-- project-manager-pr-state -->' }]]));",
         "if (args[0] === 'api' && args.includes('PATCH') && process.env.TEST_FAIL_PATCH) { console.error('state write failed'); process.exit(1); }",
         "if (args[0] === 'issue' && process.env.TEST_FAIL_ISSUE) { console.error('issue comment failed'); process.exit(1); }",
         "if (args[0] === 'pr' && args[1] === 'merge') { console.error(process.env.TEST_REFUSAL); process.exit(1); }",
@@ -3118,5 +3124,152 @@ test(
         .flat()
         .some((arg) => arg.includes('Last action: merge-policy-refused')),
     );
+  },
+);
+
+const trackerMarker = '<!-- pm-merge-policy-refusal pr=1269 head=abc123 -->';
+const trackerRunUrl =
+  'https://github.com/kostua16/amnezia-control-panel/actions/runs/50252684685';
+
+function trackerComments(...comments) {
+  return JSON.stringify([
+    comments.map((comment) => ({
+      user: { login: 'kostua16' },
+      created_at: '2026-07-01T09:00:00Z',
+      ...comment,
+    })),
+  ]);
+}
+
+function trackerCalls(calls) {
+  return {
+    posts: calls.filter(
+      (args) => args.slice(0, 3).join(' ') === 'issue comment 1305',
+    ),
+    patches: calls.filter(
+      (args) =>
+        args.includes('PATCH') &&
+        args.some((arg) => arg.includes('/issues/comments/9001')),
+    ),
+  };
+}
+
+function assertRefusalPersisted(calls, expected) {
+  assert.equal(
+    calls
+      .flat()
+      .some((arg) => arg.includes('- Last action: merge-policy-refused')),
+    expected,
+  );
+}
+
+test(
+  'PM-tracker-comment: a new refusal posts one comment led by the PR+head marker',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const { posts, patches } = trackerCalls(apply(exactPolicyRefusal).calls);
+    assert.equal(patches.length, 0);
+    assert.equal(posts.length, 1);
+    const body = posts[0][posts[0].indexOf('--body') + 1];
+    assert.equal(body.split('\n')[0], trackerMarker);
+    assert.match(body, /deferred PR #1269:/);
+    assert.ok(body.endsWith(trackerRunUrl));
+  },
+);
+
+test(
+  'PM-tracker-comment: the same PR+head refreshes the existing comment in place',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_TRACKER_COMMENTS: trackerComments({
+        id: 9001,
+        body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
+      }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(posts.length, 0);
+    assert.equal(patches.length, 1);
+    const body = patches[0].find((arg) => arg.startsWith('body='));
+    assert.ok(body.startsWith(`body=${trackerMarker}\n`));
+    assert.ok(body.endsWith(trackerRunUrl));
+    assertRefusalPersisted(result.calls, true);
+  },
+);
+
+test(
+  'PM-tracker-comment: forged, quoted, other-PR and other-head markers never match',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const body = `${trackerMarker}\nProject Manager deferred PR #1269`;
+    const cases = {
+      'untrusted author': { id: 9001, user: { login: 'attacker' }, body },
+      'marker quoted below the first line': {
+        id: 9001,
+        body: `> quoting a report\n${body}`,
+      },
+      'another PR on the same issue': {
+        id: 9001,
+        body: body.replace('pr=1269', 'pr=1270'),
+      },
+      'an earlier head of the same PR': {
+        id: 9001,
+        body: body.replace('head=abc123', 'head=old000'),
+      },
+    };
+    for (const [name, comment] of Object.entries(cases)) {
+      const result = apply(exactPolicyRefusal, undefined, {
+        TEST_TRACKER_COMMENTS: trackerComments(comment),
+      });
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+      const { posts, patches } = trackerCalls(result.calls);
+      assert.equal(patches.length, 0, name);
+      assert.equal(posts.length, 1, name);
+    }
+  },
+);
+
+test(
+  'PM-tracker-comment: a failed tracker lookup posts a new comment rather than losing the notice',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_TRACKER_LOOKUP: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(patches.length, 0);
+    assert.equal(posts.length, 1);
+    assertRefusalPersisted(result.calls, true);
+  },
+);
+
+test(
+  'PM-tracker-comment: a failed refresh propagates and leaves the refusal unpersisted for retry',
+  { skip: skipNonPosix },
+  (t) => {
+    const { candidate, plan, apply } = policyRefusalFixture(t);
+    plan([candidate]);
+    const result = apply(exactPolicyRefusal, undefined, {
+      TEST_FAIL_PATCH: '1',
+      TEST_TRACKER_COMMENTS: trackerComments({
+        id: 9001,
+        body: `${trackerMarker}\nProject Manager deferred PR #1269: older run`,
+      }),
+    });
+    assert.notEqual(result.status, 0);
+    const { posts, patches } = trackerCalls(result.calls);
+    assert.equal(patches.length, 1);
+    assert.equal(posts.length, 0);
+    assertRefusalPersisted(result.calls, false);
   },
 );
