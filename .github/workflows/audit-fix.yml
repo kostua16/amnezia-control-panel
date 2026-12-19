@@ -256,8 +256,13 @@ jobs:
 
       - name: Fail on Claude soft failure
         if: always() && steps.claude_run.outputs.claude_failed == 'true'
+        env:
+          FAILURE_REASON: ${{ steps.claude_run.outputs.claude_failure_reason }}
         run: |
-          echo "::error::Claude reported an incomplete audit."
+          reason=${FAILURE_REASON//%/%25}
+          reason=${reason//$'\r'/%0D}
+          reason=${reason//$'\n'/%0A}
+          printf '::error::Claude reported an incomplete audit. %s\n' "$reason"
           exit 1
 
       - name: Validate structured audit result
