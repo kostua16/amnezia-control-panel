@@ -10,49 +10,32 @@ function readWorkflow() {
   return fs.readFileSync(workflowPath, 'utf8');
 }
 
-test('audit-fix selects focus from github.run_number', () => {
+test('cursor advances only after a completed audit', () => {
   const workflow = readWorkflow();
-  assert.match(workflow, /audit-focus\.cjs select/);
-  assert.match(workflow, /--run-number "\$\{\{ github\.run_number \}\}"/);
+  assert.match(workflow, /audit-cursor\.cjs read/);
+  assert.match(workflow, /audit-cursor\.cjs advance/);
+  assert.match(workflow, /outputs\.advance_cursor == 'true'/);
+  assert.match(workflow, /\/gsd-audit-fix/);
 });
 
-test('audit-fix does not persist mutable cursor state', () => {
+test('scope checks bracket classification, ledger append, and gate', () => {
   const workflow = readWorkflow();
-  assert.doesNotMatch(workflow, /audit-cursor\.cjs/);
-  assert.doesNotMatch(workflow, /\.planning\/audit-cursor\.json/);
-  assert.doesNotMatch(workflow, /advance audit focus cursor/i);
-});
-
-test('audit-fix validates changed files against the selected focus before gate', () => {
-  const workflow = readWorkflow();
-  const guardIndex = workflow.indexOf('Validate audit focus changes');
-  const gateIndex = workflow.indexOf('Validate (CI-matching gate)');
-  assert.ok(guardIndex > 0, 'focus validation step must exist');
-  assert.ok(
-    gateIndex > guardIndex,
-    'focus validation must run before the gate',
+  const steps = [
+    'Validate audit focus changes',
+    'Classify audit fix lane',
+    'Update findings ledger',
+    'Validate (CI-matching gate)',
+    'Recheck scope before push',
+    'commit-and-push',
+  ];
+  assert.deepEqual(
+    steps.map((step) => workflow.indexOf(step)).sort((a, b) => a - b),
+    steps.map((step) => workflow.indexOf(step)),
   );
-  assert.match(workflow, /audit-focus\.cjs validate-changed-files/);
-});
-
-test('audit-fix focus validation exempts the workflow-owned ledger update', () => {
-  // "Update findings ledger" rewrites .planning/audit-backlog.json before the
-  // focus validation step runs. That path is outside every focus area, so the
-  // validation input must filter it out — otherwise every run that both edits
-  // files and reports findings fails before the gate (AF-L1: the ledger update
-  // rides the same PR commit; the prompt forbids the agent from editing it).
-  const workflow = readWorkflow();
-  const ledgerIndex = workflow.indexOf('Update findings ledger');
-  const guardIndex = workflow.indexOf('Validate audit focus changes');
-  const gateIndex = workflow.indexOf('Validate (CI-matching gate)');
-  assert.ok(
-    ledgerIndex > 0 && guardIndex > ledgerIndex,
-    'ledger step must run before focus validation',
-  );
-  const guardStep = workflow.slice(guardIndex, gateIndex);
+  assert.ok(steps.every((step) => workflow.includes(step)));
+  assert.match(workflow, /git restore --source=.*audit-backlog/);
   assert.match(
-    guardStep,
-    /sed -e [^\n]*audit-backlog\\\.json/,
-    'validation input must drop .planning/audit-backlog.json (exempt like auditSafe.ledgerPath)',
+    workflow,
+    /!cancelled\(\) && steps\.detect_manual_findings\.outcome/,
   );
 });

@@ -145,7 +145,7 @@ test('audit-fix reports fleet-gate failures and audit-fix cancellations', () => 
 
   assert.match(
     content,
-    /report-failure:\n\s+needs: \[fleet-gate, audit-fix\]/,
+    /report-failure:\n\s+needs: \[fleet-gate, cursor-read, audit-fix, cursor-write\]/,
     'report-failure must depend on fleet-gate directly so its failure result is visible',
   );
   assert.match(

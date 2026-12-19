@@ -21,7 +21,7 @@ test('selectFocus maps run_number 1 to the first focus area', () => {
 test('selectFocus advances by run_number and wraps around', () => {
   assert.equal(selectFocus(2).name, 'hooks');
   assert.equal(selectFocus(6).name, 'types');
-  assert.equal(selectFocus(7).name, 'components');
+  assert.equal(selectFocus(FOCUS_AREAS.length + 1).name, 'components');
 });
 
 test('selectFocus folds exclude into focus_clause', () => {

@@ -38,7 +38,7 @@ YAGNI / KISS / DRY. One finding → one minimal change. Verify with the prompt's
 - **Do NOT run `git` or `gh`. Do NOT commit/push/merge/open a PR** — the workflow handles that.
 - Use `npm run <script>` / `npx <tool>` only — never `node_modules/.bin` or `./node_modules/...`.
 - Do NOT search ignored/generated/dependency dirs (`node_modules`, `.next`, `src/generated`, coverage).
-- Narrow low-risk fixes; broad/schema/package/API-route/workflow/planning changes are allowed when needed but become manual-only PRs.
+- Narrow low-risk fixes; eligible in-focus edits follow the existing policy lanes; report out-of-focus and protected paths without edits.
 - If no worthwhile fixes → make no file changes.
 - Once verification passes, **stop** — don't run alternate test entrypoints.
 

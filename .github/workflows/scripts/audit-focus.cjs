@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
 
 const FOCUS_AREAS = [
   {
@@ -17,11 +18,13 @@ const FOCUS_AREAS = [
   {
     name: 'lib',
     path: 'src/lib',
+    exclude: ['src/lib/__tests__'],
     description: 'Library and utility code: pure functions, edge cases, types',
   },
   {
     name: 'api-routes',
     path: 'src/app/api',
+    exclude: ['src/app/api/__tests__'],
     description:
       'API route handlers: input validation, error responses, auth checks',
   },
@@ -37,6 +40,37 @@ const FOCUS_AREAS = [
     path: 'src/types',
     description:
       'TypeScript type definitions: completeness, correctness, exports',
+  },
+  {
+    name: 'tests',
+    paths: ['src/lib/__tests__', 'src/app/api/__tests__', 'scripts/__tests__'],
+  },
+  {
+    name: 'runtime',
+    paths: [
+      'src/proxy.ts',
+      'server.mjs',
+      'instrumentation.ts',
+      'instrumentation.node.ts',
+      'next.config.ts',
+      'src/instrumentation.ts',
+      'src/instrumentation.node.ts',
+    ],
+  },
+  {
+    name: 'tooling',
+    paths: ['scripts', 'prisma', 'prisma.config.ts', 'docker'],
+    exclude: ['scripts/__tests__'],
+  },
+  {
+    name: 'workflow-tooling',
+    paths: ['.github/workflows', '.github/actions'],
+    reportOnly: true,
+  },
+  {
+    name: 'agent-tooling',
+    paths: ['.claude/hooks', '.claude/scripts'],
+    reportOnly: true,
   },
 ];
 
@@ -60,10 +94,9 @@ function isWithinPath(filePath, rootPath) {
 }
 
 function focusClause(area) {
+  const roots = (area.paths ?? [area.path]).join(', ');
   const exclude = Array.isArray(area.exclude) ? area.exclude : [];
-  return exclude.length
-    ? `${area.path} (excluding ${exclude.join(', ')})`
-    : String(area.path);
+  return exclude.length ? `${roots} (excluding ${exclude.join(', ')})` : roots;
 }
 
 function parseRunNumber(value) {
@@ -105,16 +138,65 @@ function parseChangedFiles(raw) {
 
 function validateChangedFiles(changedFiles, focus) {
   const files = parseChangedFiles(changedFiles);
-  const focusPath = normalizePath(focus?.path);
-  if (!focusPath || files.length === 0) {
-    return { valid: true, files, invalid: [] };
+  const paths = focus?.paths ?? [focus?.path];
+  if (
+    !paths.length ||
+    paths.some((path) => !normalizePath(path) || path === '.')
+  ) {
+    throw new Error('Missing or invalid audit focus paths');
+  }
+  if (focus.reportOnly) {
+    return { valid: files.length === 0, files, invalid: files };
   }
   const excluded = Array.isArray(focus.exclude) ? focus.exclude : [];
-  const invalid = files.filter((file) => {
-    if (!isWithinPath(file, focusPath)) return true;
-    return excluded.some((excludePath) => isWithinPath(file, excludePath));
-  });
+  const inFocus = (file) =>
+    paths.some((path) => isWithinPath(file, path)) &&
+    !excluded.some((path) => isWithinPath(file, path));
+  const runnableTest =
+    /^(?:src\/lib|src\/app\/api)\/__tests__\/[^/]+\.test\.ts$/;
+  const hasPrimaryChange = files.some(
+    (file) => inFocus(file) && !runnableTest.test(file),
+  );
+  const invalid = files.filter(
+    (file) => !inFocus(file) && !(hasPrimaryChange && runnableTest.test(file)),
+  );
   return { valid: invalid.length === 0, files, invalid };
+}
+
+function findArea(name) {
+  const area = FOCUS_AREAS.find((entry) => entry.name === name);
+  if (!area) throw new Error('Unknown audit focus area');
+  return area;
+}
+
+function checkWorktree() {
+  const { BASELINE, AUDIT_AREA, EXPECTED_LEDGER, GITHUB_OUTPUT } = process.env;
+  if (!BASELINE || !GITHUB_OUTPUT) throw new Error('Missing audit baseline');
+  const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
+  if (git('rev-parse', 'HEAD').trim() !== BASELINE) {
+    throw new Error('Audit changed the baseline commit');
+  }
+  const ledger = '.planning/audit-backlog.json';
+  const files = [
+    ...git('diff', '--no-renames', '--name-only', '-z', BASELINE, '--').split(
+      '\0',
+    ),
+    ...git('ls-files', '--others', '--exclude-standard', '-z').split('\0'),
+  ].filter(Boolean);
+  if (
+    EXPECTED_LEDGER &&
+    git('hash-object', ledger).trim() !== EXPECTED_LEDGER
+  ) {
+    throw new Error('Workflow ledger changed after append');
+  }
+  const result = validateChangedFiles(
+    files.filter((file) => !(EXPECTED_LEDGER && file === ledger)),
+    findArea(AUDIT_AREA),
+  );
+  if (!result.valid) {
+    throw new Error(`Out-of-focus changes: ${JSON.stringify(result.invalid)}`);
+  }
+  fs.appendFileSync(GITHUB_OUTPUT, `has_changes=${files.length > 0}\n`);
 }
 
 function runSelect() {
@@ -151,6 +233,13 @@ function runCli() {
   const mode = process.argv[2];
   if (mode === 'select') {
     runSelect();
+  } else if (mode === 'describe') {
+    const area = findArea(getArg('--area'));
+    process.stdout.write(
+      focusClause(area) + (area.reportOnly ? ' (report findings only)' : ''),
+    );
+  } else if (mode === 'check-worktree') {
+    checkWorktree();
   } else if (mode === 'validate-changed-files') {
     runValidateChangedFiles();
   } else {

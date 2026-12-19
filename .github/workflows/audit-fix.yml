@@ -50,9 +50,42 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-  audit-fix:
+  cursor-read:
     needs: [fleet-gate]
     if: needs.fleet-gate.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      area: ${{ steps.cursor.outputs.area }}
+      clause: ${{ steps.cursor.outputs.clause }}
+      completed: ${{ steps.cursor.outputs.completed }}
+      skip: ${{ steps.cursor.outputs.skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Read audit cursor
+        id: cursor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          state=$(node .github/workflows/scripts/audit-cursor.cjs read)
+          area=$(jq -er '.area' <<< "$state")
+          clause=$(node .github/workflows/scripts/audit-focus.cjs describe --area "$area")
+          {
+            echo "area=$area"
+            echo "clause=$clause"
+            echo "completed=$(jq -r '.completed' <<< "$state")"
+            echo "skip=$(jq -r '.skip' <<< "$state")"
+          } >> "$GITHUB_OUTPUT"
+
+  audit-fix:
+    needs: [cursor-read]
+    if: needs.cursor-read.outputs.skip == 'false'
     runs-on: ubuntu-latest
     # Includes checkout + setup-environment (deps, prisma, gsd, rtk) before the
     # audit agent starts; the agent needs the bulk of this budget to finish a
@@ -64,6 +97,7 @@ jobs:
     # see the env block on the claude_run step.
     timeout-minutes: 45
     outputs:
+      advance_cursor: ${{ steps.complete.outputs.advance }}
       claude_failed: ${{ steps.claude_run.outputs.claude_failed }}
       claude_failure_reason: ${{ steps.claude_run.outputs.claude_failure_reason }}
       claude_num_turns: ${{ steps.claude_run.outputs.claude_num_turns }}
@@ -92,32 +126,9 @@ jobs:
           branch-name: claude-audit-work-${{ github.run_id }}
           github-token: ${{ secrets.GH_PAT }}
 
-      # AFX-E01 (#872): deterministically pick this run's focus area from the
-      # workflow run number. This keeps each run budget-sized without committing
-      # mutable cursor state into parallel automation PR branches.
-      - name: Select audit focus area
-        id: focus
-        run: |
-          set -euo pipefail
-          if node .github/workflows/scripts/audit-focus.cjs select \
-            --run-number "${{ github.run_number }}" > /tmp/audit-focus.json 2>/tmp/audit-focus.err && \
-            [ -s /tmp/audit-focus.json ]; then
-            {
-              echo "name=$(jq -r '.name' /tmp/audit-focus.json)"
-              echo "clause=$(jq -r '.focus_clause' /tmp/audit-focus.json)"
-              echo "total=$(jq -r '.total' /tmp/audit-focus.json)"
-              echo "run_number=$(jq -r '.run_number' /tmp/audit-focus.json)"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "Audit focus selection failed; falling back to full-repo audit."
-            cat /tmp/audit-focus.err >&2 || true
-            {
-              echo "name="
-              echo "clause="
-              echo "total=0"
-              echo "run_number=${{ github.run_number }}"
-            } >> "$GITHUB_OUTPUT"
-          fi
+      - name: Record audit baseline
+        id: baseline
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Audit repository and apply targeted fixes
         id: claude_run
@@ -145,6 +156,7 @@ jobs:
             {
               "type": "object",
               "additionalProperties": true,
+              "required": ["fixed_findings", "manual_findings"],
               "properties": {
                 "summary": {
                   "type": "string"
@@ -215,12 +227,12 @@ jobs:
             code-review@claude-plugins-official
             security-guidance@claude-plugins-official
           prompt: |
-            /gsd:audit-fix
-            Audit focus area for this run (AFX-E01 per-run rotation): ${{ steps.focus.outputs.name }} under ${{ steps.focus.outputs.clause }}.
-            Confine your audit and fixes to files within that focus area, honoring any exclusions in the clause; other areas are covered by future runs selected deterministically from the GitHub run number. If no focus area is named above (empty name/clause), fall back to a full-repository audit.
+            /gsd-audit-fix
+            Audit focus area for this run (AFX-E01 per-run rotation): ${{ needs.cursor-read.outputs.area }} under ${{ needs.cursor-read.outputs.clause }}.
+            Confine your audit and fixes to files within that focus area, honoring any exclusions in the clause; the workflow advances the cursor after successful completion. These instructions override generic UAT and commit steps.
             Implement targeted fixes, run the most relevant verification you can, and stop once the audit findings are addressed.
 
-            Before fresh auditing, read `.planning/audit-backlog.json`: entries with status "open" or "manual" are the accumulated audit backlog — re-examine those findings first. Report every still-present backlog entry again in `manual_findings` (or in `fixed_findings` when you fixed it this run) so the persisted ledger stays accurate.
+            Before fresh auditing, read `.planning/audit-backlog.json`: entries with status "open" or "manual" are the accumulated audit backlog — re-examine only entries with files in your selected area. Leave all other entries untouched. Report still-present in-focus entries in `manual_findings` (or in `fixed_findings` when you fixed it this run) so the persisted ledger stays accurate.
 
             When running tests or lint, always use `npm run <script>` or `npx <tool>` — never invoke binaries directly via node_modules paths (e.g. avoid `node node_modules/.bin/...` or `./node_modules/...`).
 
@@ -230,7 +242,7 @@ jobs:
             - Do NOT commit, push, merge, or open a PR. The workflow handles that.
             - Keep changes reviewable; avoid broad refactors unless they are directly required by the audit finding.
             - Prefer narrow, low-risk fixes in components, hooks, formatting helpers, API response helpers, resource monitoring, and monitoring types.
-            - If the selected focus area exposes a broad, security-sensitive, schema, package, workflow, planning, or out-of-focus finding, report it as a manual finding instead of editing outside the focus area.
+            - Report out-of-focus and report-only findings without editing. Keep eligible in-focus changes for the workflow to classify into its existing safe or manual-review lane. Runnable regression tests may accompany an in-focus fix.
             - If no worthwhile fixes are identified, make no file changes.
             - Use project-level commands for verification: `npm test`, `npm run lint`, and targeted `npx prettier --check ...`.
             - Do NOT execute binaries through `node_modules` paths; use package scripts or `npx` instead.
@@ -245,8 +257,40 @@ jobs:
       - name: Fail on Claude soft failure
         if: always() && steps.claude_run.outputs.claude_failed == 'true'
         run: |
-          echo "::error::Claude soft failure: ${{ steps.claude_run.outputs.claude_failure_reason }}"
+          echo "::error::Claude reported an incomplete audit."
           exit 1
+
+      - name: Validate structured audit result
+        id: result
+        env:
+          RESULT: ${{ steps.claude_run.outputs.structured_output }}
+          IS_ERROR: ${{ steps.claude_run.outputs.claude_is_error }}
+        run: |
+          set -euo pipefail
+          test "$IS_ERROR" != true
+          jq -e '(.fixed_findings | type == "array") and (.manual_findings | type == "array")' <<< "$RESULT" >/dev/null
+
+      - name: Check out trusted audit helpers
+        if: steps.result.outcome == 'success'
+        id: trusted
+        env:
+          BASELINE: ${{ steps.baseline.outputs.sha }}
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          git archive "$BASELINE" .github/workflows | tar -x -C "$dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Validate audit focus changes
+        id: scope
+        env:
+          BASELINE: ${{ steps.baseline.outputs.sha }}
+          AUDIT_AREA: ${{ needs.cursor-read.outputs.area }}
+        run: |
+          set -euo pipefail
+          git restore --source="$BASELINE" --staged --worktree -- .planning/audit-backlog.json
+          git diff --exit-code "$BASELINE" -- .github/actions .github/workflows
+          node "${{ steps.trusted.outputs.dir }}/.github/workflows/scripts/audit-focus.cjs" check-worktree
 
       - name: Classify audit fix lane
         id: classify
@@ -258,8 +302,8 @@ jobs:
           CLAUDE_LAST_OUTPUT: ${{ steps.claude_run.outputs.claude_last_output }}
         run: |
           # PR Finalizer independently re-validates audit-safe policy from PR file metadata.
-          node .github/workflows/scripts/classify-audit-fix.cjs \
-            --policy-file .github/workflows/policy.json \
+          node "${{ steps.trusted.outputs.dir }}/.github/workflows/scripts/classify-audit-fix.cjs" \
+            --policy-file "${{ steps.trusted.outputs.dir }}/.github/workflows/policy.json" \
             --mode "$AUDIT_FIX_MODE" \
             --run-id "$RUN_ID" \
             > /tmp/audit-classification.json
@@ -280,53 +324,30 @@ jobs:
           echo "Audit fix lane: $(jq -r '.branch_name' /tmp/audit-classification.json)"
           echo "Audit fix classification: $(jq -r '.reason' /tmp/audit-classification.json)"
 
-      - name: Detect manual audit findings
-        id: detect_manual_findings
-        env:
-          CLAUDE_STRUCTURED_OUTPUT: ${{ steps.claude_run.outputs.structured_output }}
-          CLAUDE_LAST_OUTPUT: ${{ steps.claude_run.outputs.claude_last_output }}
-          PR_BODY: ${{ steps.classify.outputs.body }}
-        run: node .github/workflows/scripts/upsert-audit-manual-findings.cjs --report-only
-
       - name: Update findings ledger
         id: update_ledger
         env:
           CLAUDE_STRUCTURED_OUTPUT: ${{ steps.claude_run.outputs.structured_output }}
           CLAUDE_LAST_OUTPUT: ${{ steps.claude_run.outputs.claude_last_output }}
           RUN_ID: ${{ github.run_id }}
-        run: node .github/workflows/scripts/audit-findings-ledger.cjs --append --ledger .planning/audit-backlog.json
+        run: node "${{ steps.trusted.outputs.dir }}/.github/workflows/scripts/audit-findings-ledger.cjs" --append --ledger .planning/audit-backlog.json
 
-      - name: Restore composite action files (Claude agent may alter working tree)
-        if: steps.claude_run.outputs.claude_changed_files_list != ''
-        run: git checkout HEAD -- .github/actions/
-
-      - name: Validate audit focus changes
-        if: steps.claude_run.outputs.claude_changed_files_list != '' && steps.focus.outputs.total != '0' && steps.focus.outputs.total != ''
-        run: |
-          set -euo pipefail
-          # The "Update findings ledger" step rewrites
-          # .planning/audit-backlog.json before this validation runs, and that
-          # path sits outside every focus area — exclude it here or every
-          # finding-producing run fails before the gate (same exemption as
-          # policy.json's auditSafe.ledgerPath / AF-L1; the prompt already
-          # forbids the agent from editing the ledger, so a diff on it at this
-          # point is the ledger step's own write, not agent drift).
-          {
-            git diff --name-only HEAD 2>/dev/null || true
-            git ls-files --others --exclude-standard 2>/dev/null || true
-          } | sed -e '/^$/d' -e '/^\.planning\/audit-backlog\.json$/d' | sort -u > /tmp/audit-changed-files.txt
-          if [ ! -s /tmp/audit-changed-files.txt ]; then
-            echo "No post-restore changes to validate against audit focus."
-            exit 0
-          fi
-          node .github/workflows/scripts/audit-focus.cjs validate-changed-files \
-            --focus /tmp/audit-focus.json \
-            --changed-files /tmp/audit-changed-files.txt
+      - name: Record workflow ledger hash
+        id: ledger_hash
+        run: echo "hash=$(git hash-object .planning/audit-backlog.json)" >> "$GITHUB_OUTPUT"
 
       - name: Validate (CI-matching gate)
         id: gate
-        if: steps.claude_run.outputs.claude_changed_files_list != '' || steps.update_ledger.outputs.changed == 'true'
+        if: steps.scope.outputs.has_changes == 'true' || steps.update_ledger.outputs.changed == 'true'
         uses: ./.github/actions/validate-pr-gate
+
+      - name: Recheck scope before push
+        if: steps.gate.outputs.gate_passed == 'true'
+        env:
+          BASELINE: ${{ steps.baseline.outputs.sha }}
+          AUDIT_AREA: ${{ needs.cursor-read.outputs.area }}
+          EXPECTED_LEDGER: ${{ steps.ledger_hash.outputs.hash }}
+        run: node "${{ steps.trusted.outputs.dir }}/.github/workflows/scripts/audit-focus.cjs" check-worktree
 
       - uses: ./.github/actions/commit-and-push
         id: push
@@ -354,26 +375,68 @@ jobs:
           draft: ${{ steps.classify.outputs.draft }}
           require-rich-body: 'true'
 
+      - name: Detect manual audit findings
+        id: detect_manual_findings
+        if: ${{ !cancelled() && steps.trusted.outcome == 'success' }}
+        env:
+          CLAUDE_STRUCTURED_OUTPUT: ${{ steps.claude_run.outputs.structured_output }}
+          CLAUDE_LAST_OUTPUT: ${{ steps.claude_run.outputs.claude_last_output }}
+          PR_BODY: ${{ steps.classify.outputs.body }}
+        run: node "${{ steps.trusted.outputs.dir }}/.github/workflows/scripts/upsert-audit-manual-findings.cjs" --report-only
+
       - name: Ensure manual finding labels
-        if: steps.detect_manual_findings.outputs.finding_count != '0'
-        uses: ./.github/actions/ensure-workflow-labels
-        with:
-          github-token: ${{ secrets.GH_PAT }}
-          policy-file: .github/workflows/policy.json
-          names: auto-fix,needs-review,audit-manual-finding
+        if: ${{ !cancelled() && steps.detect_manual_findings.outcome == 'success' && steps.detect_manual_findings.outputs.finding_count != '0' }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          dir="${{ steps.trusted.outputs.dir }}/.github/workflows"
+          node "$dir/scripts/ensure-workflow-labels.cjs" --policy-file "$dir/policy.json" \
+            --mode diff --names auto-fix,needs-review,audit-manual-finding
 
       - name: Create issues for manual audit findings
-        if: steps.detect_manual_findings.outputs.finding_count != '0'
+        if: ${{ !cancelled() && steps.detect_manual_findings.outcome == 'success' && steps.detect_manual_findings.outputs.finding_count != '0' }}
         id: manual_findings
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
           CLAUDE_STRUCTURED_OUTPUT: ${{ steps.claude_run.outputs.structured_output }}
           CLAUDE_LAST_OUTPUT: ${{ steps.claude_run.outputs.claude_last_output }}
           PR_BODY: ${{ steps.classify.outputs.body }}
-          CHANGED_FILES: ${{ steps.claude_run.outputs.claude_changed_files_list }}
+          CHANGED_FILES: ${{ steps.push.outputs.pushed == 'true' && steps.claude_run.outputs.claude_changed_files_list || '' }}
           SOURCE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SOURCE_PR_URL: ${{ steps.audit_pr.outputs.pr_url }}
-        run: node .github/workflows/scripts/upsert-audit-manual-findings.cjs
+        run: node "${{ steps.trusted.outputs.dir }}/.github/workflows/scripts/upsert-audit-manual-findings.cjs"
+
+      - name: Confirm completed audit
+        id: complete
+        env:
+          HAS_CHANGES: ${{ steps.scope.outputs.has_changes }}
+          LEDGER_CHANGED: ${{ steps.update_ledger.outputs.changed }}
+          PUSHED: ${{ steps.push.outputs.pushed }}
+          PR_OUTCOME: ${{ steps.audit_pr.outcome }}
+        run: |
+          if [[ "$HAS_CHANGES" != false || "$LEDGER_CHANGED" == true ]]; then
+            test "$PUSHED" = true && test "$PR_OUTCOME" = success || exit 1
+          fi
+          echo "advance=true" >> "$GITHUB_OUTPUT"
+
+  cursor-write:
+    needs: [cursor-read, audit-fix]
+    if: needs.audit-fix.result == 'success' && needs.audit-fix.outputs.advance_cursor == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Advance audit cursor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUDIT_AREA: ${{ needs.cursor-read.outputs.area }}
+          EXPECTED_COMPLETED: ${{ needs.cursor-read.outputs.completed }}
+        run: node .github/workflows/scripts/audit-cursor.cjs advance
 
   reconcile:
     name: Reconcile resolved audit issues
@@ -400,8 +463,8 @@ jobs:
           ./.github/workflows/scripts/reconcile-audit-issues.sh
 
   report-failure:
-    needs: [fleet-gate, audit-fix]
-    if: always() && (needs.audit-fix.result == 'failure' || needs.audit-fix.result == 'cancelled' || needs.fleet-gate.result == 'failure')
+    needs: [fleet-gate, cursor-read, audit-fix, cursor-write]
+    if: always() && (needs.audit-fix.result == 'failure' || needs.audit-fix.result == 'cancelled' || needs.fleet-gate.result == 'failure' || needs.cursor-read.result == 'failure' || needs.cursor-write.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
