@@ -19,12 +19,16 @@ const FOCUS_AREAS = [
     name: 'lib',
     path: 'src/lib',
     exclude: ['src/lib/__tests__'],
+    companionTests: /^src\/lib\/__tests__\/[^/]+\.test\.ts$/,
+    companionTestGlob: 'src/lib/__tests__/*.test.ts',
     description: 'Library and utility code: pure functions, edge cases, types',
   },
   {
     name: 'api-routes',
     path: 'src/app/api',
     exclude: ['src/app/api/__tests__'],
+    companionTests: /^src\/app\/api\/__tests__\/[^/]+\.test\.ts$/,
+    companionTestGlob: 'src/app/api/__tests__/*.test.ts',
     description:
       'API route handlers: input validation, error responses, auth checks',
   },
@@ -59,8 +63,17 @@ const FOCUS_AREAS = [
   },
   {
     name: 'tooling',
-    paths: ['scripts', 'prisma', 'prisma.config.ts', 'docker'],
+    paths: [
+      'scripts',
+      'prisma',
+      'prisma.config.ts',
+      'docker',
+      'eslint.config.mjs',
+      'postcss.config.mjs',
+    ],
     exclude: ['scripts/__tests__'],
+    companionTests: /^scripts\/__tests__\/[^/]+\.test\.cjs$/,
+    companionTestGlob: 'scripts/__tests__/*.test.cjs',
   },
   {
     name: 'workflow-tooling',
@@ -101,8 +114,13 @@ function isWithinPath(filePath, rootPath) {
 
 function focusClause(area) {
   const roots = (area.paths ?? [area.path]).join(', ');
-  const exclude = Array.isArray(area.exclude) ? area.exclude : [];
-  return exclude.length ? `${roots} (excluding ${exclude.join(', ')})` : roots;
+  const excluded = area.exclude?.length
+    ? ` (excluding ${area.exclude.join(', ')})`
+    : '';
+  const companion = area.companionTestGlob
+    ? `; companion tests for in-focus fixes: ${area.companionTestGlob}`
+    : '';
+  return roots + excluded + companion;
 }
 
 function parseChangedFiles(raw) {
@@ -140,20 +158,14 @@ function focusContains(focus) {
 
 function validateChangedFiles(changedFiles, focus) {
   const files = parseChangedFiles(changedFiles);
-  const contains = focusContains(focus);
+  const inFocus = focusContains(focus);
   if (focus.reportOnly) {
     return { valid: files.length === 0, files, invalid: files };
   }
-  const inFocus = contains;
-  const runnableTest = (file) =>
-    /^(?:src\/lib|src\/app\/api)\/__tests__\/[^/]+\.test\.ts$/.test(file) ||
-    (focus.name === 'tooling' &&
-      /^scripts\/__tests__\/[^/]+\.test\.cjs$/.test(file));
-  const hasPrimaryChange = files.some(
-    (file) => inFocus(file) && !runnableTest(file),
-  );
+  const hasPrimaryChange = files.some(inFocus);
   const invalid = files.filter(
-    (file) => !inFocus(file) && !(hasPrimaryChange && runnableTest(file)),
+    (file) =>
+      !inFocus(file) && !(hasPrimaryChange && focus.companionTests?.test(file)),
   );
   return { valid: invalid.length === 0, files, invalid };
 }
@@ -198,6 +210,7 @@ function runCli() {
   const mode = process.argv[2];
   if (mode === 'describe') {
     const area = findArea(getArg('--area'));
+    focusContains(area);
     process.stdout.write(
       focusClause(area) + (area.reportOnly ? ' (report findings only)' : ''),
     );

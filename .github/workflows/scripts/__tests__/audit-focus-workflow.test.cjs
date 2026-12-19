@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const yaml = require('js-yaml');
 
 const workflowPath = path.join(__dirname, '..', '..', 'audit-fix.yml');
 
@@ -16,6 +17,28 @@ test('cursor advances only after a completed audit', () => {
   assert.match(workflow, /audit-cursor\.cjs advance/);
   assert.match(workflow, /outputs\.advance_cursor == 'true'/);
   assert.match(workflow, /\/gsd-audit-fix/);
+});
+
+test('the workflow serializes cursor initialization and advancement by ref', () => {
+  const workflow = yaml.load(readWorkflow());
+  assert.equal(
+    workflow.concurrency.group,
+    '${{ github.workflow }}-${{ github.ref }}',
+  );
+  assert.equal(workflow.concurrency['cancel-in-progress'], false);
+});
+
+test('structured findings must cite at least one file for ledger scoping', () => {
+  const workflow = yaml.load(readWorkflow());
+  const audit = workflow.jobs['audit-fix'].steps.find(
+    ({ id }) => id === 'claude_run',
+  );
+  const properties = JSON.parse(audit.with['json-schema']).properties;
+  for (const name of ['fixed_findings', 'manual_findings']) {
+    const { required, properties: fields } = properties[name].items;
+    assert.ok(required.includes('files'));
+    assert.equal(fields.files.minItems, 1);
+  }
 });
 
 test('scope checks bracket classification, ledger append, and gate', () => {

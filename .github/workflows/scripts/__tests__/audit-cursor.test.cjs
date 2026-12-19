@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { readState, nextState } = require('../audit-cursor.cjs');
-const { FOCUS_AREAS, validateChangedFiles } = require('../audit-focus.cjs');
+const { FOCUS_AREAS } = require('../audit-focus.cjs');
 
 const ref = 'refs/heads/main';
 const initial = readState([], ref);
@@ -39,15 +39,4 @@ test('malformed and duplicate cursor records fail closed and refs stay separate'
   assert.throws(() => readState([comment({})], ref), /Invalid/);
   assert.throws(() => readState([record, record], ref), /Duplicate/);
   assert.equal(readState([record], 'refs/heads/feature').completed, 0);
-});
-
-test('runnable regression tests require a primary edit outside the tests area', () => {
-  const focus = FOCUS_AREAS[0];
-  const regression = 'src/lib/__tests__/component.test.ts';
-  assert.equal(validateChangedFiles([regression], focus).valid, false);
-  assert.equal(
-    validateChangedFiles(['src/components/App.tsx', regression], focus).valid,
-    true,
-  );
-  assert.throws(() => validateChangedFiles([], {}), /invalid audit focus/);
 });

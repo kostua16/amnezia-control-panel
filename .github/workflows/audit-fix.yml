@@ -14,6 +14,7 @@ on:
           - auto
           - manual-only
 
+# Serialize cursor reads, audits, and cursor writes for each ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -168,6 +169,7 @@ jobs:
                   "items": {
                     "type": "object",
                     "additionalProperties": true,
+                    "required": ["files"],
                     "properties": {
                       "finding_id": {
                         "type": "string"
@@ -183,8 +185,10 @@ jobs:
                       },
                       "files": {
                         "type": "array",
+                        "minItems": 1,
                         "items": {
-                          "type": "string"
+                          "type": "string",
+                          "minLength": 1
                         }
                       }
                     }
@@ -195,7 +199,7 @@ jobs:
                   "items": {
                     "type": "object",
                     "additionalProperties": true,
-                    "required": ["summary", "details"],
+                    "required": ["summary", "details", "files"],
                     "properties": {
                       "finding_id": {
                         "type": "string"
@@ -211,8 +215,10 @@ jobs:
                       },
                       "files": {
                         "type": "array",
+                        "minItems": 1,
                         "items": {
-                          "type": "string"
+                          "type": "string",
+                          "minLength": 1
                         }
                       }
                     }
@@ -244,7 +250,7 @@ jobs:
             - Do NOT commit, push, merge, or open a PR. The workflow handles that.
             - Keep changes reviewable; avoid broad refactors unless they are directly required by the audit finding.
             - Prefer narrow, low-risk fixes in components, hooks, formatting helpers, API response helpers, resource monitoring, and monitoring types.
-            - Report out-of-focus and report-only findings without editing. Keep eligible in-focus changes for the workflow to classify into its existing safe or manual-review lane. Runnable regression tests may accompany an in-focus fix. Keep scratch files outside the worktree or remove them before finishing.
+            - Report out-of-focus and report-only findings without editing. Keep eligible in-focus changes for the workflow to classify into its existing safe or manual-review lane. Add companion regression tests outside the focus paths only when the focus clause explicitly allows them. Keep scratch files outside the worktree or remove them before finishing.
             - If no worthwhile fixes are identified, make no file changes.
             - Use project-level commands for verification: `npm test`, `npm run lint`, and targeted `npx prettier --check ...`.
             - Do NOT execute binaries through `node_modules` paths; use package scripts or `npx` instead.
