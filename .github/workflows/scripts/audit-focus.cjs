@@ -69,7 +69,13 @@ const FOCUS_AREAS = [
   },
   {
     name: 'agent-tooling',
-    paths: ['.claude/hooks', '.claude/scripts'],
+    paths: [
+      '.claude/hooks',
+      '.claude/scripts',
+      '.claude/agents',
+      '.claude/skills',
+      '.claude/commands',
+    ],
     reportOnly: true,
   },
 ];
@@ -99,35 +105,6 @@ function focusClause(area) {
   return exclude.length ? `${roots} (excluding ${exclude.join(', ')})` : roots;
 }
 
-function parseRunNumber(value) {
-  const runNumber = Number(value);
-  if (!Number.isInteger(runNumber) || runNumber <= 0) {
-    throw new Error(`invalid run number: ${value}`);
-  }
-  return runNumber;
-}
-
-function selectFocus(runNumberValue, focusAreas = FOCUS_AREAS) {
-  const total = Array.isArray(focusAreas) ? focusAreas.length : 0;
-  if (total === 0) {
-    throw new Error('no focus areas configured');
-  }
-  const runNumber = parseRunNumber(runNumberValue);
-  const index = (runNumber - 1) % total;
-  const area = focusAreas[index];
-  const exclude = Array.isArray(area.exclude) ? area.exclude : [];
-  return {
-    name: String(area.name ?? ''),
-    path: String(area.path ?? ''),
-    exclude,
-    description: String(area.description ?? ''),
-    focus_clause: focusClause(area),
-    index,
-    total,
-    run_number: runNumber,
-  };
-}
-
 function parseChangedFiles(raw) {
   if (Array.isArray(raw)) return raw.map(normalizePath).filter(Boolean);
   return String(raw ?? '')
@@ -136,29 +113,47 @@ function parseChangedFiles(raw) {
     .filter(Boolean);
 }
 
-function validateChangedFiles(changedFiles, focus) {
-  const files = parseChangedFiles(changedFiles);
+function focusContains(focus) {
   const paths = focus?.paths ?? [focus?.path];
+  const excluded = focus?.exclude === undefined ? [] : focus.exclude;
+  const validPath = (path) =>
+    typeof path === 'string' &&
+    normalizePath(path).length > 0 &&
+    !/^[\/]|^[A-Za-z]:/.test(normalizePath(path)) &&
+    !normalizePath(path)
+      .split('/')
+      .some((part) => part === '.' || part === '..');
   if (
+    !Array.isArray(paths) ||
     !paths.length ||
-    paths.some((path) => !normalizePath(path) || path === '.')
+    !paths.every(validPath) ||
+    !Array.isArray(excluded) ||
+    !excluded.every(validPath)
   ) {
     throw new Error('Missing or invalid audit focus paths');
   }
+  return (file) =>
+    validPath(file) &&
+    paths.some((path) => isWithinPath(file, path)) &&
+    !excluded.some((path) => isWithinPath(file, path));
+}
+
+function validateChangedFiles(changedFiles, focus) {
+  const files = parseChangedFiles(changedFiles);
+  const contains = focusContains(focus);
   if (focus.reportOnly) {
     return { valid: files.length === 0, files, invalid: files };
   }
-  const excluded = Array.isArray(focus.exclude) ? focus.exclude : [];
-  const inFocus = (file) =>
-    paths.some((path) => isWithinPath(file, path)) &&
-    !excluded.some((path) => isWithinPath(file, path));
-  const runnableTest =
-    /^(?:src\/lib|src\/app\/api)\/__tests__\/[^/]+\.test\.ts$/;
+  const inFocus = contains;
+  const runnableTest = (file) =>
+    /^(?:src\/lib|src\/app\/api)\/__tests__\/[^/]+\.test\.ts$/.test(file) ||
+    (focus.name === 'tooling' &&
+      /^scripts\/__tests__\/[^/]+\.test\.cjs$/.test(file));
   const hasPrimaryChange = files.some(
-    (file) => inFocus(file) && !runnableTest.test(file),
+    (file) => inFocus(file) && !runnableTest(file),
   );
   const invalid = files.filter(
-    (file) => !inFocus(file) && !(hasPrimaryChange && runnableTest.test(file)),
+    (file) => !inFocus(file) && !(hasPrimaryChange && runnableTest(file)),
   );
   return { valid: invalid.length === 0, files, invalid };
 }
@@ -196,55 +191,21 @@ function checkWorktree() {
   if (!result.valid) {
     throw new Error(`Out-of-focus changes: ${JSON.stringify(result.invalid)}`);
   }
-  fs.appendFileSync(GITHUB_OUTPUT, `has_changes=${files.length > 0}\n`);
-}
-
-function runSelect() {
-  const out = selectFocus(getArg('--run-number'));
-  process.stdout.write(JSON.stringify(out));
-}
-
-function runValidateChangedFiles() {
-  const focusPath = getArg('--focus');
-  const changedFilesPath = getArg('--changed-files');
-  if (!focusPath || !changedFilesPath) {
-    process.stderr.write(
-      'audit-focus: validate-changed-files requires --focus and --changed-files\n',
-    );
-    process.exit(2);
-  }
-  const focus = JSON.parse(fs.readFileSync(focusPath, 'utf8'));
-  const changedFiles = fs.readFileSync(changedFilesPath, 'utf8');
-  const result = validateChangedFiles(changedFiles, focus);
-  if (!result.valid) {
-    for (const file of result.invalid) {
-      process.stderr.write(
-        `::error file=${file}::Audit focus "${focus.name}" permits changes only under ${focus.focus_clause}\n`,
-      );
-    }
-    process.exit(1);
-  }
-  process.stdout.write(
-    JSON.stringify({ ok: true, checked: result.files.length }),
-  );
+  fs.appendFileSync(GITHUB_OUTPUT, `has_changes=${result.files.length > 0}\n`);
 }
 
 function runCli() {
   const mode = process.argv[2];
-  if (mode === 'select') {
-    runSelect();
-  } else if (mode === 'describe') {
+  if (mode === 'describe') {
     const area = findArea(getArg('--area'));
     process.stdout.write(
       focusClause(area) + (area.reportOnly ? ' (report findings only)' : ''),
     );
   } else if (mode === 'check-worktree') {
     checkWorktree();
-  } else if (mode === 'validate-changed-files') {
-    runValidateChangedFiles();
   } else {
     process.stderr.write(
-      `audit-focus: unknown mode "${mode}" (select|validate-changed-files)\n`,
+      `audit-focus: unknown mode "${mode}" (describe|check-worktree)\n`,
     );
     process.exit(2);
   }
@@ -256,9 +217,9 @@ module.exports = {
   getArg,
   isWithinPath,
   normalizePath,
-  parseRunNumber,
   parseChangedFiles,
-  selectFocus,
+  findArea,
+  focusContains,
   validateChangedFiles,
 };
 

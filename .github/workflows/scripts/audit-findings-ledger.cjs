@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /* eslint-disable @typescript-eslint/no-require-imports */
 
+const { findArea, focusContains } = require('./audit-focus.cjs');
 const fs = require('fs');
 const {
   collectManualFindings,
@@ -385,10 +386,15 @@ function runCli() {
     const fixedFindings = collectFixedFindings({
       structuredOutput: process.env.CLAUDE_STRUCTURED_OUTPUT,
     });
+    const inScope = process.env.AUDIT_AREA
+      ? focusContains(findArea(process.env.AUDIT_AREA))
+      : null;
+    const acceptsFinding = (finding) =>
+      !inScope || (finding.files.length > 0 && finding.files.every(inScope));
     const result = appendToLedger({
       ledger,
-      fixedFindings,
-      manualFindings,
+      fixedFindings: fixedFindings.filter(acceptsFinding),
+      manualFindings: manualFindings.filter(acceptsFinding),
       runId,
       now: new Date().toISOString(),
     });

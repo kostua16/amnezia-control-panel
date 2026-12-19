@@ -373,6 +373,38 @@ test('serialization is deterministic: sorted fingerprints, stable field order', 
   }
 });
 
+test('focused append preserves existing out-of-area findings', () => {
+  const filePath = path.join(makeTempDir(), 'audit-backlog.json');
+  const manual = {
+    summary: 'Existing note',
+    details: 'Details',
+    files: ['src/hooks/example.ts'],
+  };
+  const append = (result, area = '') =>
+    runCliScript(['--append', '--ledger', filePath], {
+      AUDIT_AREA: area,
+      CLAUDE_STRUCTURED_OUTPUT: JSON.stringify(result),
+    });
+  const seed = append({ manual_findings: [manual] });
+  assert.equal(seed.status, 0, seed.stderr);
+  const update = append(
+    {
+      fixed_findings: [manual],
+      manual_findings: [
+        { ...manual, summary: 'In focus', files: ['src/lib/example.ts'] },
+      ],
+    },
+    'lib',
+  );
+  assert.equal(update.status, 0, update.stderr);
+  const findings = loadLedger(filePath).findings;
+  assert.equal(findings.length, 2);
+  assert.equal(
+    findings.find(({ summary }) => summary === manual.summary).status,
+    'manual',
+  );
+});
+
 test('missing ledger initializes empty and CLI append writes the file', () => {
   const dir = makeTempDir();
   const filePath = path.join(dir, 'audit-backlog.json');

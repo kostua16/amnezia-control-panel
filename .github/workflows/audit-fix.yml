@@ -244,7 +244,7 @@ jobs:
             - Do NOT commit, push, merge, or open a PR. The workflow handles that.
             - Keep changes reviewable; avoid broad refactors unless they are directly required by the audit finding.
             - Prefer narrow, low-risk fixes in components, hooks, formatting helpers, API response helpers, resource monitoring, and monitoring types.
-            - Report out-of-focus and report-only findings without editing. Keep eligible in-focus changes for the workflow to classify into its existing safe or manual-review lane. Runnable regression tests may accompany an in-focus fix.
+            - Report out-of-focus and report-only findings without editing. Keep eligible in-focus changes for the workflow to classify into its existing safe or manual-review lane. Runnable regression tests may accompany an in-focus fix. Keep scratch files outside the worktree or remove them before finishing.
             - If no worthwhile fixes are identified, make no file changes.
             - Use project-level commands for verification: `npm test`, `npm run lint`, and targeted `npx prettier --check ...`.
             - Do NOT execute binaries through `node_modules` paths; use package scripts or `npx` instead.
@@ -334,6 +334,7 @@ jobs:
       - name: Update findings ledger
         id: update_ledger
         env:
+          AUDIT_AREA: ${{ needs.cursor-read.outputs.area }}
           CLAUDE_STRUCTURED_OUTPUT: ${{ steps.claude_run.outputs.structured_output }}
           CLAUDE_LAST_OUTPUT: ${{ steps.claude_run.outputs.claude_last_output }}
           RUN_ID: ${{ github.run_id }}
@@ -471,7 +472,7 @@ jobs:
 
   report-failure:
     needs: [fleet-gate, cursor-read, audit-fix, cursor-write]
-    if: always() && (needs.audit-fix.result == 'failure' || needs.audit-fix.result == 'cancelled' || needs.fleet-gate.result == 'failure' || needs.cursor-read.result == 'failure' || needs.cursor-write.result == 'failure')
+    if: always() && (needs.audit-fix.result == 'failure' || needs.audit-fix.result == 'cancelled' || needs.fleet-gate.result == 'failure' || needs.cursor-read.result == 'failure' || needs.cursor-read.result == 'cancelled' || needs.cursor-write.result == 'failure' || needs.cursor-write.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
