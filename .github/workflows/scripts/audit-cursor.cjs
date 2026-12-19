@@ -49,9 +49,13 @@ function main() {
     throw new Error('CURSOR_ISSUE must be a positive issue number');
   }
   const issue = `repos/${GITHUB_REPOSITORY}/issues/${CURSOR_ISSUE}/comments`;
-  const gh = (...args) =>
-    execFileSync('gh', ['api', ...args], { encoding: 'utf8' });
-  const comments = JSON.parse(gh('--paginate', '--slurp', issue)).flat();
+  const comments = JSON.parse(
+    execFileSync('gh', ['api', '--paginate', '--slurp', issue], {
+      encoding: 'utf8',
+      // The cursor issue can accumulate many pages of comments.
+      maxBuffer: 32 * 1024 * 1024,
+    }),
+  ).flat();
   const state = readState(comments, GITHUB_REF);
   if (process.argv[2] === 'read') {
     process.stdout.write(
@@ -74,13 +78,14 @@ function main() {
   const endpoint = state.id
     ? `repos/${GITHUB_REPOSITORY}/issues/comments/${state.id}`
     : issue;
-  gh(
+  execFileSync('gh', [
+    'api',
     '--method',
     state.id ? 'PATCH' : 'POST',
     endpoint,
     '-f',
     `body=${state.marker}\n${JSON.stringify(next)}`,
-  );
+  ]);
 }
 
 module.exports = { readState, nextState };
