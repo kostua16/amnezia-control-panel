@@ -94,6 +94,12 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GH_PAT }}
 
+      - name: Record checkout for action cleanup
+        id: action-cleanup-source
+        run: |
+          cleanup_sha=$(git rev-parse HEAD)
+          printf 'sha=%s\n' "$cleanup_sha" >> "$GITHUB_OUTPUT"
+
       - uses: ./.github/actions/setup-environment
         with:
           github-token: ${{ secrets.GH_PAT }}
@@ -161,18 +167,19 @@ jobs:
         if: steps.metadata.outputs.should_analyze == 'true'
         uses: ./.github/actions/setup-bot-git
 
-      # The agent action may come from an older target branch.
-      - name: Check out workflow bot policy
+      # Read policy from the workflow commit even when the agent runs on an
+      # older target branch. Fetch that commit if it is missing locally.
+      - name: Materialize workflow bot policy
         if: steps.metadata.outputs.should_analyze == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .git/workflow-bot-policy
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /.github/workflows/policy.json
-            /.github/workflows/scripts/resolve-allowed-bots.cjs
+        env:
+          POLICY_SHA: ${{ github.workflow_sha }}
+        run: |
+          git cat-file -e "$POLICY_SHA^{commit}" ||
+            git fetch --no-tags origin "$POLICY_SHA"
+          rm -rf .git/workflow-bot-policy
+          mkdir -p .git/workflow-bot-policy/.github/workflows/scripts
+          git show "$POLICY_SHA:.github/workflows/policy.json" > .git/workflow-bot-policy/.github/workflows/policy.json
+          git show "$POLICY_SHA:.github/workflows/scripts/resolve-allowed-bots.cjs" > .git/workflow-bot-policy/.github/workflows/scripts/resolve-allowed-bots.cjs
 
       - name: Resolve workflow bot policy
         id: workflow-bot-policy
@@ -284,6 +291,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh pr edit "${{ matrix.pr-number }}" --add-label "planning-intake-open"
+
+      # Switching to the PR base can replace the composite manifest after its
+      # post steps have been registered (actions/runner#2816). Restore the
+      # original manifest and its local post action even if analysis failed.
+      - name: Restore setup actions for cleanup
+        if: always() && steps.action-cleanup-source.outputs.sha != ''
+        env:
+          ACTION_CLEANUP_SHA: ${{ steps.action-cleanup-source.outputs.sha }}
+        run: |
+          git restore --source="$ACTION_CLEANUP_SHA" --worktree -- \
+            .github/actions/setup-environment/action.yml .github/actions/log-rate-limit
 
   wake-orchestrator:
     needs: [collect-targets, improve]
