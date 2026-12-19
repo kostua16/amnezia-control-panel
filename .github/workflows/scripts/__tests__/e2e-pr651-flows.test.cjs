@@ -143,21 +143,34 @@ test('audit-fix reports fleet-gate failures and audit-fix cancellations', () => 
     'utf8',
   );
 
+  const { needs, if: condition } =
+    require('js-yaml').load(content).jobs['report-failure'];
+  for (const job of [
+    'fleet-gate',
+    'cursor-read',
+    'audit-fix',
+    'cursor-write',
+  ]) {
+    assert.ok(needs.includes(job), `report-failure must depend on ${job}`);
+  }
   assert.match(
-    content,
-    /report-failure:\n\s+needs: \[fleet-gate, audit-fix\]/,
-    'report-failure must depend on fleet-gate directly so its failure result is visible',
-  );
-  assert.match(
-    content,
+    condition,
     /needs\.audit-fix\.result == 'cancelled'/,
     'report-failure must still run when audit-fix is cancelled',
   );
   assert.match(
-    content,
+    condition,
     /needs\.fleet-gate\.result == 'failure'/,
     'report-failure must run when fleet-gate fails before audit-fix starts',
   );
+  for (const job of ['fleet-gate', 'cursor-read', 'cursor-write']) {
+    for (const result of ['failure', 'cancelled']) {
+      assert.ok(
+        condition.includes(`needs.${job}.result == '${result}'`),
+        `report-failure must handle ${job} ${result}`,
+      );
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------
