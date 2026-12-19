@@ -229,6 +229,8 @@ module.exports = {
   isNotFoundError,
   isQuotaError,
   listExistingLabels,
+  normalizeColor,
+  normalizeDescription,
   planLabelChanges,
   updateArgs,
 };

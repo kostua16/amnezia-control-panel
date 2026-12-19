@@ -92,6 +92,20 @@ jobs:
           NODE
           cat "$drift_summary" >> "$GITHUB_STEP_SUMMARY"
 
+      - id: label_taxonomy
+        name: Audit label taxonomy
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        shell: bash
+        run: |
+          taxonomy_summary="${RUNNER_TEMP}/label-taxonomy-summary.md"
+          node .github/workflows/scripts/label-taxonomy-audit.cjs \
+            --repo "${{ github.repository }}" \
+            --policy-file .github/workflows/policy.json \
+            --summary-file "$taxonomy_summary"
+          cat "$taxonomy_summary" >> "$GITHUB_STEP_SUMMARY"
+
       - id: branch
         name: Prepare maintenance branch
         uses: ./.github/actions/prepare-automation-branch
