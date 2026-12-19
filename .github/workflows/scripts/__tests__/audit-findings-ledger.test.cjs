@@ -373,6 +373,93 @@ test('serialization is deterministic: sorted fingerprints, stable field order', 
   }
 });
 
+test('focused append preserves existing out-of-area findings', () => {
+  const filePath = path.join(makeTempDir(), 'audit-backlog.json');
+  const manual = {
+    summary: 'Existing note',
+    details: 'Details',
+    files: ['src/hooks/example.ts'],
+  };
+  const append = (result, area = '') =>
+    runCliScript(['--append', '--ledger', filePath], {
+      AUDIT_AREA: area,
+      CLAUDE_STRUCTURED_OUTPUT: JSON.stringify(result),
+    });
+  const seed = append({ manual_findings: [manual] });
+  assert.equal(seed.status, 0, seed.stderr);
+  const update = append(
+    {
+      fixed_findings: [manual],
+      manual_findings: [
+        { ...manual, summary: 'In focus', files: ['src/lib/example.ts'] },
+      ],
+    },
+    'lib',
+  );
+  assert.equal(update.status, 0, update.stderr);
+  const findings = loadLedger(filePath).findings;
+  assert.equal(findings.length, 2);
+  assert.equal(
+    findings.find(({ summary }) => summary === manual.summary).status,
+    'manual',
+  );
+});
+
+test('focused append accepts companion paths and requires edits for fixed findings', () => {
+  const filePath = path.join(makeTempDir(), 'audit-backlog.json');
+  const source = 'src/lib/parser.ts';
+  const companion = 'src/lib/__tests__/parser.test.ts';
+  const finding = (summary, files) => ({ summary, details: summary, files });
+  const cli = runCliScript(['--append', '--ledger', filePath], {
+    AUDIT_AREA: 'lib',
+    AUDIT_CHANGED_FILES: JSON.stringify([source, companion]),
+    CLAUDE_STRUCTURED_OUTPUT: JSON.stringify({
+      fixed_findings: [
+        finding('Fixed parser', [source, companion]),
+        finding('No matching edit', ['src/lib/untouched.ts']),
+        finding('Outside scope', [
+          source,
+          'src/app/api/__tests__/users.test.ts',
+        ]),
+      ],
+      manual_findings: [
+        finding('Parser needs a follow-up', [source, companion]),
+      ],
+    }),
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  const findings = loadLedger(filePath).findings;
+  assert.equal(findings.length, 2);
+  assert.equal(
+    findings.find(({ summary }) => summary === 'Fixed parser').status,
+    'fixed',
+  );
+  assert.equal(
+    findings.find(({ summary }) => summary === 'Parser needs a follow-up')
+      .status,
+    'manual',
+  );
+});
+
+test('report-only areas record manual findings and cannot mark findings fixed', () => {
+  const filePath = path.join(makeTempDir(), 'audit-backlog.json');
+  const files = ['.github/workflows/audit-fix.yml'];
+  const cli = runCliScript(['--append', '--ledger', filePath], {
+    AUDIT_AREA: 'workflow-tooling',
+    AUDIT_CHANGED_FILES: JSON.stringify(files),
+    CLAUDE_STRUCTURED_OUTPUT: JSON.stringify({
+      fixed_findings: [{ summary: 'Claimed fix', details: 'Details', files }],
+      manual_findings: [
+        { summary: 'Manual follow-up', details: 'Details', files },
+      ],
+    }),
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  const findings = loadLedger(filePath).findings;
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].status, 'manual');
+});
+
 test('missing ledger initializes empty and CLI append writes the file', () => {
   const dir = makeTempDir();
   const filePath = path.join(dir, 'audit-backlog.json');
