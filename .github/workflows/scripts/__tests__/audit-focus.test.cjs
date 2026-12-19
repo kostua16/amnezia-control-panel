@@ -117,6 +117,14 @@ test('multi-path focus, report-only scope and tooling companion tests', () => {
     () => validateChangedFiles([], { paths: ['src/../scripts'] }),
     /invalid audit focus/,
   );
+  assert.throws(
+    () =>
+      validateChangedFiles([], {
+        path: 'src',
+        companionTestGlob: '**/*.test.ts',
+      }),
+    /invalid audit focus/,
+  );
 });
 
 test('worktree guard verifies the ledger before excluding it from edit checks', (t) => {
@@ -168,6 +176,7 @@ test('worktree guard verifies the ledger before excluding it from edit checks', 
   const result = check(expected);
   assert.equal(result.status, 0, result.stderr);
   assert.match(fs.readFileSync(output, 'utf8'), /^has_changes=false/m);
+  assert.match(fs.readFileSync(output, 'utf8'), /^changed_files=\[\]$/m);
 
   fs.writeFileSync(path.join(cwd, 'scratch.txt'), 'scratch');
   assert.match(check(expected).stderr, /Out-of-focus changes:.*scratch.txt/);

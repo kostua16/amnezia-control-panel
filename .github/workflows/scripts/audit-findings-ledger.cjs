@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 /* eslint-disable @typescript-eslint/no-require-imports */
 
-const { findArea, focusContains } = require('./audit-focus.cjs');
+const {
+  findArea,
+  focusContains,
+  normalizePath,
+  validateChangedFiles,
+} = require('./audit-focus.cjs');
 const fs = require('fs');
 const {
   collectManualFindings,
@@ -386,14 +391,35 @@ function runCli() {
     const fixedFindings = collectFixedFindings({
       structuredOutput: process.env.CLAUDE_STRUCTURED_OUTPUT,
     });
-    const inScope = process.env.AUDIT_AREA
-      ? focusContains(findArea(process.env.AUDIT_AREA))
+    const area = process.env.AUDIT_AREA
+      ? findArea(process.env.AUDIT_AREA)
       : null;
+    const inScope = area ? focusContains(area) : null;
+    const changedFiles = area
+      ? JSON.parse(process.env.AUDIT_CHANGED_FILES || '[]')
+      : [];
+    if (
+      !Array.isArray(changedFiles) ||
+      !changedFiles.every((file) => typeof file === 'string')
+    ) {
+      throw new Error('Invalid verified audit change list');
+    }
+    const changed = new Set(changedFiles);
     const acceptsFinding = (finding) =>
-      !inScope || (finding.files.length > 0 && finding.files.every(inScope));
+      !area ||
+      (finding.files.length > 0 &&
+        (area.reportOnly
+          ? finding.files.every(inScope)
+          : validateChangedFiles(finding.files, area).valid));
     const result = appendToLedger({
       ledger,
-      fixedFindings: fixedFindings.filter(acceptsFinding),
+      fixedFindings: fixedFindings.filter(
+        (finding) =>
+          acceptsFinding(finding) &&
+          (!area ||
+            (!area.reportOnly &&
+              finding.files.some((file) => changed.has(normalizePath(file))))),
+      ),
       manualFindings: manualFindings.filter(acceptsFinding),
       runId,
       now: new Date().toISOString(),

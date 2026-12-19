@@ -37,6 +37,8 @@ test('structured findings must cite at least one file for ledger scoping', () =>
   for (const name of ['fixed_findings', 'manual_findings']) {
     const { required, properties: fields } = properties[name].items;
     assert.ok(required.includes('files'));
+    assert.ok(required.includes('summary'));
+    assert.ok(required.includes('details'));
     assert.equal(fields.files.minItems, 1);
   }
 });
@@ -57,6 +59,10 @@ test('scope checks bracket classification, ledger append, and gate', () => {
   );
   assert.ok(steps.every((step) => workflow.includes(step)));
   assert.match(workflow, /git restore --source=.*audit-backlog/);
+  assert.match(
+    workflow,
+    /AUDIT_CHANGED_FILES: \$\{\{ steps\.scope\.outputs\.changed_files \}\}/,
+  );
   assert.match(
     workflow,
     /!cancelled\(\) && steps\.detect_manual_findings\.outcome/,

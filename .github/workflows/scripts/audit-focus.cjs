@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
+const { posix } = require('node:path');
 
 const FOCUS_AREAS = [
   {
@@ -19,7 +20,6 @@ const FOCUS_AREAS = [
     name: 'lib',
     path: 'src/lib',
     exclude: ['src/lib/__tests__'],
-    companionTests: /^src\/lib\/__tests__\/[^/]+\.test\.ts$/,
     companionTestGlob: 'src/lib/__tests__/*.test.ts',
     description: 'Library and utility code: pure functions, edge cases, types',
   },
@@ -27,7 +27,6 @@ const FOCUS_AREAS = [
     name: 'api-routes',
     path: 'src/app/api',
     exclude: ['src/app/api/__tests__'],
-    companionTests: /^src\/app\/api\/__tests__\/[^/]+\.test\.ts$/,
     companionTestGlob: 'src/app/api/__tests__/*.test.ts',
     description:
       'API route handlers: input validation, error responses, auth checks',
@@ -72,7 +71,6 @@ const FOCUS_AREAS = [
       'postcss.config.mjs',
     ],
     exclude: ['scripts/__tests__'],
-    companionTests: /^scripts\/__tests__\/[^/]+\.test\.cjs$/,
     companionTestGlob: 'scripts/__tests__/*.test.cjs',
   },
   {
@@ -146,7 +144,11 @@ function focusContains(focus) {
     !paths.length ||
     !paths.every(validPath) ||
     !Array.isArray(excluded) ||
-    !excluded.every(validPath)
+    !excluded.every(validPath) ||
+    (focus.companionTestGlob !== undefined &&
+      (typeof focus.companionTestGlob !== 'string' ||
+        !/^[\w./-]+\/\*\.test\.(?:ts|cjs)$/.test(focus.companionTestGlob) ||
+        !excluded.includes(posix.dirname(focus.companionTestGlob))))
   ) {
     throw new Error('Missing or invalid audit focus paths');
   }
@@ -165,7 +167,12 @@ function validateChangedFiles(changedFiles, focus) {
   const hasPrimaryChange = files.some(inFocus);
   const invalid = files.filter(
     (file) =>
-      !inFocus(file) && !(hasPrimaryChange && focus.companionTests?.test(file)),
+      !inFocus(file) &&
+      !(
+        hasPrimaryChange &&
+        focus.companionTestGlob &&
+        posix.matchesGlob(file, focus.companionTestGlob)
+      ),
   );
   return { valid: invalid.length === 0, files, invalid };
 }
@@ -203,7 +210,10 @@ function checkWorktree() {
   if (!result.valid) {
     throw new Error(`Out-of-focus changes: ${JSON.stringify(result.invalid)}`);
   }
-  fs.appendFileSync(GITHUB_OUTPUT, `has_changes=${result.files.length > 0}\n`);
+  fs.appendFileSync(
+    GITHUB_OUTPUT,
+    `has_changes=${result.files.length > 0}\nchanged_files=${JSON.stringify(result.files)}\n`,
+  );
 }
 
 function runCli() {

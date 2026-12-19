@@ -163,7 +163,7 @@ test('audit-fix reports fleet-gate failures and audit-fix cancellations', () => 
     /needs\.fleet-gate\.result == 'failure'/,
     'report-failure must run when fleet-gate fails before audit-fix starts',
   );
-  for (const job of ['cursor-read', 'cursor-write']) {
+  for (const job of ['fleet-gate', 'cursor-read', 'cursor-write']) {
     for (const result of ['failure', 'cancelled']) {
       assert.ok(
         condition.includes(`needs.${job}.result == '${result}'`),
