@@ -311,8 +311,11 @@ describe('upsert-planning-pr', () => {
       assert.equal(escapeInline('use `npm test` here'), "use 'npm test' here");
     });
 
-    it('strips HTML comments', () => {
-      assert.equal(escapeInline('before<!-- hidden -->after'), 'beforeafter');
+    it('neutralizes HTML comment delimiters, keeping inner text', () => {
+      assert.equal(
+        escapeInline('before<!-- hidden -->after'),
+        'before <!- - hidden - -> after',
+      );
     });
 
     it('strips markdown links, keeping link text', () => {
@@ -670,11 +673,11 @@ describe('upsert-planning-pr', () => {
 
       assert.match(
         plan,
-        /Fix 'marker' -- see docs \(owner: 'team', type: quick\)/,
+        /Fix 'marker' <!- - hidden - -> -- see docs \(owner: 'team', type: quick\)/,
       );
       assert.match(
         plan,
-        /pr100\.4: Plan -- avoid 'markers' \(owner: maintainer\)/,
+        /pr100\.4: Plan <!- - hidden - -> -- avoid 'markers' \(owner: maintainer\)/,
       );
       assert.doesNotMatch(plan, /<!--|\[docs\]|\[quick\]|`/);
     });
