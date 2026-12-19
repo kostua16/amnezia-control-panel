@@ -418,7 +418,9 @@ function runCli() {
           acceptsFinding(finding) &&
           (!area ||
             (!area.reportOnly &&
-              finding.files.some((file) => changed.has(normalizePath(file))))),
+              finding.files.some(
+                (file) => inScope(file) && changed.has(normalizePath(file)),
+              ))),
       ),
       manualFindings: manualFindings.filter(acceptsFinding),
       runId,

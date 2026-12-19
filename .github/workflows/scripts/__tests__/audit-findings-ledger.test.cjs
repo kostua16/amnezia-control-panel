@@ -417,6 +417,7 @@ test('focused append accepts companion paths and requires edits for fixed findin
       fixed_findings: [
         finding('Fixed parser', [source, companion]),
         finding('No matching edit', ['src/lib/untouched.ts']),
+        finding('Only companion changed', ['src/lib/untouched.ts', companion]),
         finding('Outside scope', [
           source,
           'src/app/api/__tests__/users.test.ts',
