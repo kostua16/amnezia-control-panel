@@ -21,6 +21,8 @@ concurrency:
 env:
   MAX_TURNS: 70
   NODE_VERSION: '24.x'
+  # A storage issue without a cursor comment starts at the first area.
+  CURSOR_ISSUE: ${{ vars.CURSOR_ISSUE || '872' }}
 
 permissions:
   contents: write

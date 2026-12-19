@@ -39,12 +39,16 @@ function nextState(state, runNumber, expected, area) {
 }
 
 function main() {
-  const { GITHUB_REPOSITORY, GITHUB_REF, GITHUB_RUN_NUMBER } = process.env;
+  const { CURSOR_ISSUE, GITHUB_REPOSITORY, GITHUB_REF, GITHUB_RUN_NUMBER } =
+    process.env;
   const runNumber = Number(GITHUB_RUN_NUMBER);
   if (!Number.isSafeInteger(runNumber) || runNumber < 1 || !GITHUB_REF) {
     throw new Error('Missing audit run metadata');
   }
-  const issue = `repos/${GITHUB_REPOSITORY}/issues/872/comments`;
+  if (!CURSOR_ISSUE || !/^[1-9][0-9]*$/.test(CURSOR_ISSUE)) {
+    throw new Error('CURSOR_ISSUE must be a positive issue number');
+  }
+  const issue = `repos/${GITHUB_REPOSITORY}/issues/${CURSOR_ISSUE}/comments`;
   const gh = (...args) =>
     execFileSync('gh', ['api', ...args], { encoding: 'utf8' });
   const comments = JSON.parse(gh('--paginate', '--slurp', issue)).flat();
