@@ -28,3 +28,6 @@ scopes:
           - .github/actions/**/*
           - .github/workflows/*
           - .github/workflows/**/*
+    barrier_files:
+      include:
+        - '**/*'
