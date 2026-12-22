@@ -90,6 +90,48 @@ test('does not override required_pass_labels when maintainer-approved on trusted
   ]);
 });
 
+test('trusts mergify configuration branches as automation-fix', () => {
+  // Mergify opens config-migration PRs (e.g. deprecated-syntax updates) from
+  // mergify/configuration-* branches. They must classify as trusted
+  // automation so the finalizer can merge them once review labels and
+  // required checks pass; backport branches (mergify/bp/*) stay untrusted.
+  const result = evaluatePrPolicy(
+    makePr({
+      headRefName:
+        'mergify/configuration-deprecated-update/merge_queue_mode_to_scopes',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    policy,
+    [{ filename: '.mergify.yml', additions: 3, deletions: 0 }],
+  );
+
+  assert.equal(result.pr_class, 'automation-fix');
+  assert.equal(result.eligible, true);
+  assert.equal(result.manual_only, false);
+  assert.equal(result.blocked_reason, null);
+  assert.deepEqual(result.required_pass_labels, [
+    'ai-review-passed',
+    'security-review-passed',
+  ]);
+});
+
+test('keeps mergify backport branches outside trusted automation', () => {
+  const result = evaluatePrPolicy(
+    makePr({
+      headRefName: 'mergify/bp/main-abcdef1',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    policy,
+    [{ filename: '.mergify.yml', additions: 3, deletions: 0 }],
+  );
+
+  assert.equal(result.pr_class, 'other');
+  // Untrusted non-dependabot PRs evaluate eligible to null (the trailing
+  // dependabotUpdate && … operand), not false — both mean "human merge".
+  assert.ok(!result.eligible);
+  assert.equal(result.manual_only, false);
+});
+
 test('keeps normal source changes out of generated-state policy', () => {
   const result = evaluatePrPolicy(makePr(), policy, [
     {

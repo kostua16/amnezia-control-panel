@@ -4,7 +4,8 @@
   "trustedAutomationBranchPrefixes": [
     "claude-auto-fix-ci-",
     "claude-fix-issue-",
-    "claude-maintenance-"
+    "claude-maintenance-",
+    "mergify/configuration-"
   ],
   "manualOnlyBranchPrefixes": ["claude-audit-fix-"],
   "cleanupBranchPrefixes": ["codex/", "claude/", "dependabot/"],
