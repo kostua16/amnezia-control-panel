@@ -248,6 +248,73 @@ test('rejects an allowlist key that drifted from trustedAutomationBranchPrefixes
   );
 });
 
+test('applies the narrowest allow list when trusted prefixes overlap', () => {
+  // Overlapping prefixes must resolve order-independently to the longest
+  // match: a broad "mergify/" lane listed before the narrow
+  // "mergify/configuration-" lane cannot bypass the narrow allow list and
+  // auto-merge a source change.
+  for (const order of [
+    ['mergify/', 'mergify/configuration-'],
+    ['mergify/configuration-', 'mergify/'],
+  ]) {
+    const overlapping = structuredClone(policy);
+    overlapping.trustedAutomationBranchPrefixes = order;
+
+    const result = evaluatePrPolicy(
+      makePr({
+        headRefName: 'mergify/configuration-deprecated-update/queue_mode',
+        labels: ['ai-review-passed', 'security-review-passed'],
+      }),
+      overlapping,
+      [{ filename: 'src/lib/server-example.ts', additions: 3, deletions: 1 }],
+    );
+
+    assert.equal(result.pr_class, 'automation-fix');
+    assert.equal(result.eligible, false);
+    assert.equal(result.manual_only, true);
+    assert.match(result.blocked_reason, /allow list/);
+  }
+});
+
+test('inherits the broader allow list when a narrower overlapping prefix has none', () => {
+  // The narrow prefix carries no entry of its own: it must inherit the
+  // broader matching prefix's allow list rather than fail open to the
+  // unrestricted automation lane, while the allow-listed files themselves
+  // still auto-merge.
+  const overlapping = structuredClone(policy);
+  overlapping.trustedAutomationBranchPrefixes.push('mergify/');
+  overlapping.trustedAutomationAllowedPaths['mergify/'] = ['.mergify.yml'];
+  delete overlapping.trustedAutomationAllowedPaths['mergify/configuration-'];
+
+  const blocked = evaluatePrPolicy(
+    makePr({
+      headRefName: 'mergify/configuration-deprecated-update/queue_mode',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    overlapping,
+    [{ filename: 'src/lib/server-example.ts', additions: 3, deletions: 1 }],
+  );
+
+  assert.equal(blocked.pr_class, 'automation-fix');
+  assert.equal(blocked.eligible, false);
+  assert.equal(blocked.manual_only, true);
+  assert.match(blocked.blocked_reason, /allow list/);
+
+  const allowed = evaluatePrPolicy(
+    makePr({
+      headRefName: 'mergify/configuration-deprecated-update/queue_mode',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    overlapping,
+    [{ filename: '.mergify.yml', additions: 3, deletions: 0 }],
+  );
+
+  assert.equal(allowed.pr_class, 'automation-fix');
+  assert.equal(allowed.eligible, true);
+  assert.equal(allowed.manual_only, false);
+  assert.equal(allowed.blocked_reason, null);
+});
+
 test('keeps normal source changes out of generated-state policy', () => {
   const result = evaluatePrPolicy(makePr(), policy, [
     {

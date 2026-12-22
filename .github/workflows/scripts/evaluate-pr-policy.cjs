@@ -486,22 +486,25 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
   // stays order-independent: a broader prefix listed before a narrower one
   // (e.g. a future "mergify/") can never silently bypass the narrow
   // prefix's path allow list.
-  const matchedTrustedAutomationPrefix = policy.trustedAutomationBranchPrefixes
-    .filter((prefix) => headRefName.startsWith(prefix))
-    .reduce(
-      (longest, prefix) => (prefix.length > longest.length ? prefix : longest),
-      '',
-    );
+  const matchingTrustedAutomationPrefixes =
+    policy.trustedAutomationBranchPrefixes
+      .filter((prefix) => headRefName.startsWith(prefix))
+      .sort((a, b) => b.length - a.length);
+  const matchedTrustedAutomationPrefix =
+    matchingTrustedAutomationPrefixes[0] ?? '';
   const isTrustedAutomation = matchedTrustedAutomationPrefix !== '';
   // Per-prefix allow list bounds what a trusted automation branch may
   // auto-merge: prefixes with an entry in trustedAutomationAllowedPaths stay
   // eligible only while every changed file matches the entry's globs, so a
   // config-migration prefix cannot carry arbitrary source changes into
-  // auto-merge. Prefixes without an entry keep the broad lane; a present but
-  // malformed entry fails closed (matches nothing).
-  const trustedAutomationAllowedGlobs = matchedTrustedAutomationPrefix
-    ? policy.trustedAutomationAllowedPaths?.[matchedTrustedAutomationPrefix]
-    : undefined;
+  // auto-merge. The entry resolves from the nearest matching prefix that
+  // carries one, so a narrower prefix without its own entry inherits the
+  // broader prefix's restriction instead of restoring the broad lane; no
+  // matching entry at all keeps the broad lane, and a present but malformed
+  // entry fails closed (matches nothing).
+  const trustedAutomationAllowedGlobs = matchingTrustedAutomationPrefixes
+    .map((prefix) => (policy.trustedAutomationAllowedPaths ?? {})[prefix])
+    .find((globs) => globs !== undefined);
   const trustedAutomationAllowed =
     trustedAutomationAllowedGlobs === undefined ||
     (files.length > 0 &&
