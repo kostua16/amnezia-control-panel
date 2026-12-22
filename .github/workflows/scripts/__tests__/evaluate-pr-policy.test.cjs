@@ -179,6 +179,75 @@ test('keeps mergify configuration branches manual when editing the legacy workfl
   assert.equal(result.manual_only, true);
 });
 
+test('keeps broad automation lanes auto-merging source changes without an allowlist entry', () => {
+  // Prefixes without a trustedAutomationAllowedPaths entry (e.g.
+  // claude-fix-issue-*) keep the broad automation lane. If the undefined
+  // entry ever regressed to "treat as restricted", every existing
+  // automation lane would silently lose auto-merge eligibility.
+  const result = evaluatePrPolicy(
+    makePr({
+      headRefName: 'claude-fix-issue-4242',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    policy,
+    [{ filename: 'src/lib/server-example.ts', additions: 10, deletions: 2 }],
+  );
+
+  assert.equal(result.pr_class, 'automation-fix');
+  assert.equal(result.eligible, true);
+  assert.equal(result.manual_only, false);
+  assert.equal(result.blocked_reason, null);
+});
+
+test('fails closed when an allow-listed automation branch reports no files', () => {
+  // files.length > 0 is part of the allow-list gate: an empty file payload
+  // cannot prove every changed path is inside the allow list, so the branch
+  // falls back to manual merge instead of auto-merging unproven changes.
+  const result = evaluatePrPolicy(
+    makePr({
+      headRefName: 'mergify/configuration-deprecated-update/queue_mode',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    policy,
+    [],
+  );
+
+  assert.equal(result.pr_class, 'automation-fix');
+  assert.equal(result.eligible, false);
+  assert.equal(result.manual_only, true);
+  assert.match(result.blocked_reason, /allow list/);
+});
+
+test('rejects a non-array trusted automation allowlist entry at validation', () => {
+  // A bare-string entry is a policy.json type error: validatePolicy must
+  // throw at the boundary instead of coercing it to [] and surfacing a
+  // confusing evaluation-time blocked_reason.
+  const malformed = structuredClone(policy);
+  malformed.trustedAutomationAllowedPaths['mergify/configuration-'] =
+    '.mergify.yml';
+
+  assert.throws(
+    () => evaluatePrPolicy(makePr(), malformed, []),
+    /must be an array of path globs/,
+  );
+});
+
+test('rejects an allowlist key that drifted from trustedAutomationBranchPrefixes', () => {
+  // A typo'd key (mergify/configuration instead of mergify/configuration-)
+  // used to resolve to undefined at evaluation time and silently restore
+  // the unrestricted broad lane for the real prefix; validation must
+  // catch the drift instead.
+  const drifted = structuredClone(policy);
+  drifted.trustedAutomationAllowedPaths['mergify/configuration'] = [
+    '.mergify.yml',
+  ];
+
+  assert.throws(
+    () => evaluatePrPolicy(makePr(), drifted, []),
+    /must match a trustedAutomationBranchPrefixes entry/,
+  );
+});
+
 test('keeps normal source changes out of generated-state policy', () => {
   const result = evaluatePrPolicy(makePr(), policy, [
     {

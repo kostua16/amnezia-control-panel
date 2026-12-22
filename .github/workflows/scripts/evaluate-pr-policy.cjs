@@ -382,10 +382,20 @@ function validatePolicy(policy) {
       policy.trustedAutomationAllowedPaths,
     )) {
       if (prefix.startsWith('_')) continue;
-      validateSupportedGlobs(
-        `trustedAutomationAllowedPaths.${prefix}`,
-        Array.isArray(globs) ? globs : [],
-      );
+      // Fail closed at the policy boundary: a malformed (non-array) entry or
+      // a key that drifted from trustedAutomationBranchPrefixes must throw
+      // here, not silently restore the unrestricted broad automation lane.
+      if (!Array.isArray(globs)) {
+        throw new Error(
+          `trustedAutomationAllowedPaths.${prefix} must be an array of path globs`,
+        );
+      }
+      if (!(policy.trustedAutomationBranchPrefixes ?? []).includes(prefix)) {
+        throw new Error(
+          `trustedAutomationAllowedPaths.${prefix} must match a trustedAutomationBranchPrefixes entry`,
+        );
+      }
+      validateSupportedGlobs(`trustedAutomationAllowedPaths.${prefix}`, globs);
     }
   }
 
@@ -472,11 +482,17 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
   const isAuditManualBranch =
     auditSafeConfig.manualBranchPrefix &&
     headRefName.startsWith(auditSafeConfig.manualBranchPrefix);
-  const matchedTrustedAutomationPrefix =
-    policy.trustedAutomationBranchPrefixes.find((prefix) =>
-      headRefName.startsWith(prefix),
-    ) ?? null;
-  const isTrustedAutomation = matchedTrustedAutomationPrefix !== null;
+  // Longest (most specific) matching prefix wins, so allowlist enforcement
+  // stays order-independent: a broader prefix listed before a narrower one
+  // (e.g. a future "mergify/") can never silently bypass the narrow
+  // prefix's path allow list.
+  const matchedTrustedAutomationPrefix = policy.trustedAutomationBranchPrefixes
+    .filter((prefix) => headRefName.startsWith(prefix))
+    .reduce(
+      (longest, prefix) => (prefix.length > longest.length ? prefix : longest),
+      '',
+    );
+  const isTrustedAutomation = matchedTrustedAutomationPrefix !== '';
   // Per-prefix allow list bounds what a trusted automation branch may
   // auto-merge: prefixes with an entry in trustedAutomationAllowedPaths stay
   // eligible only while every changed file matches the entry's globs, so a
