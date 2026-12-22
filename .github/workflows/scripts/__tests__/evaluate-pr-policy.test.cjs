@@ -128,8 +128,55 @@ test('keeps mergify backport branches outside trusted automation', () => {
   assert.equal(result.pr_class, 'other');
   // Untrusted non-dependabot PRs evaluate eligible to null (the trailing
   // dependabotUpdate && … operand), not false — both mean "human merge".
-  assert.ok(!result.eligible);
+  assert.equal(result.eligible, null);
   assert.equal(result.manual_only, false);
+});
+
+test('blocks mergify configuration branches that touch out-of-scope paths', () => {
+  // The mergify/configuration- trust lane is bounded by its per-prefix allow
+  // list (.mergify.yml only): a PR carrying source or manifest changes must
+  // fall back to manual merge even with both review labels present.
+  const result = evaluatePrPolicy(
+    makePr({
+      headRefName: 'mergify/configuration-deprecated-update/queue_mode',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    policy,
+    [
+      { filename: '.mergify.yml', additions: 3, deletions: 0 },
+      { filename: 'src/lib/server-example.ts', additions: 12, deletions: 4 },
+      { filename: 'package.json', additions: 1, deletions: 1 },
+    ],
+  );
+
+  assert.equal(result.pr_class, 'automation-fix');
+  assert.equal(result.eligible, false);
+  assert.equal(result.manual_only, true);
+  assert.match(result.blocked_reason, /allow list/);
+});
+
+test('keeps mergify configuration branches manual when editing the legacy workflow-path config', () => {
+  // .github/** is repo-wide manual-only and this lane gets no manual-path
+  // exemption: the legacy .github/workflows/mergify.yml location must stay
+  // human-merged even though it is a Mergify config file.
+  const result = evaluatePrPolicy(
+    makePr({
+      headRefName: 'mergify/configuration-x',
+      labels: ['ai-review-passed', 'security-review-passed'],
+    }),
+    policy,
+    [
+      {
+        filename: '.github/workflows/mergify.yml',
+        additions: 2,
+        deletions: 2,
+      },
+    ],
+  );
+
+  assert.equal(result.pr_class, 'automation-fix');
+  assert.equal(result.eligible, false);
+  assert.equal(result.manual_only, true);
 });
 
 test('keeps normal source changes out of generated-state policy', () => {

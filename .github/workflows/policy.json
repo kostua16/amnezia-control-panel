@@ -7,6 +7,10 @@
     "claude-maintenance-",
     "mergify/configuration-"
   ],
+  "trustedAutomationAllowedPaths": {
+    "_comment": "Per-prefix path allowlist for trustedAutomationBranchPrefixes. Prefixes without an entry keep the broad automation lane; prefixes with an entry only stay auto-merge eligible while every changed file matches the entry's globs (evaluate-pr-policy.cjs fails closed otherwise). Mergify config-migration PRs only edit the root .mergify.yml — the legacy .github/workflows/mergify.yml location stays manual-only via manualOnlyPathGlobs.",
+    "mergify/configuration-": [".mergify.yml"]
+  },
   "manualOnlyBranchPrefixes": ["claude-audit-fix-"],
   "cleanupBranchPrefixes": ["codex/", "claude/", "dependabot/"],
   "planningBranchPrefix": "claude-planning-pr-",

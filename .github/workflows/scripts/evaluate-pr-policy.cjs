@@ -377,6 +377,18 @@ function validatePolicy(policy) {
     policy.improveQualifyingGlobs ?? [],
   );
 
+  if (policy.trustedAutomationAllowedPaths) {
+    for (const [prefix, globs] of Object.entries(
+      policy.trustedAutomationAllowedPaths,
+    )) {
+      if (prefix.startsWith('_')) continue;
+      validateSupportedGlobs(
+        `trustedAutomationAllowedPaths.${prefix}`,
+        Array.isArray(globs) ? globs : [],
+      );
+    }
+  }
+
   if (policy.auditSafe) {
     validateSupportedGlobs(
       'auditSafe.allowedPathGlobs',
@@ -460,9 +472,25 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
   const isAuditManualBranch =
     auditSafeConfig.manualBranchPrefix &&
     headRefName.startsWith(auditSafeConfig.manualBranchPrefix);
-  const isTrustedAutomation = policy.trustedAutomationBranchPrefixes.some(
-    (prefix) => headRefName.startsWith(prefix),
-  );
+  const matchedTrustedAutomationPrefix =
+    policy.trustedAutomationBranchPrefixes.find((prefix) =>
+      headRefName.startsWith(prefix),
+    ) ?? null;
+  const isTrustedAutomation = matchedTrustedAutomationPrefix !== null;
+  // Per-prefix allow list bounds what a trusted automation branch may
+  // auto-merge: prefixes with an entry in trustedAutomationAllowedPaths stay
+  // eligible only while every changed file matches the entry's globs, so a
+  // config-migration prefix cannot carry arbitrary source changes into
+  // auto-merge. Prefixes without an entry keep the broad lane; a present but
+  // malformed entry fails closed (matches nothing).
+  const trustedAutomationAllowedGlobs = matchedTrustedAutomationPrefix
+    ? policy.trustedAutomationAllowedPaths?.[matchedTrustedAutomationPrefix]
+    : undefined;
+  const trustedAutomationAllowed =
+    trustedAutomationAllowedGlobs === undefined ||
+    (files.length > 0 &&
+      Array.isArray(trustedAutomationAllowedGlobs) &&
+      files.every((file) => matchesAny(file, trustedAutomationAllowedGlobs)));
   const isManualBranch = policy.manualOnlyBranchPrefixes.some((prefix) =>
     headRefName.startsWith(prefix),
   );
@@ -527,6 +555,12 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
   } else if (isTrustedAutomation) {
     prClass = 'automation-fix';
     requiredPassLabels = ['ai-review-passed', 'security-review-passed'];
+
+    if (!trustedAutomationAllowed) {
+      manualOnly = true;
+      blockedReason =
+        'trusted automation branch touched paths outside its allow list';
+    }
   } else if (dependabotUpdate) {
     const disallowedPrefix = policy.dependabot.manualOnlyBranchPrefixes.some(
       (prefix) => headRefName.startsWith(prefix),
@@ -587,7 +621,7 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
     !isCrossRepository &&
     !manualOnly &&
     blockedLabels.length === 0 &&
-    (isTrustedAutomation ||
+    ((isTrustedAutomation && trustedAutomationAllowed) ||
       Boolean(isAuditSafeBranch) ||
       (isTrustedPlanningBranch && trustedPlanningAllowed) ||
       (isGsdExecutionBranch && gsdExecutionEvaluation?.eligible) ||
