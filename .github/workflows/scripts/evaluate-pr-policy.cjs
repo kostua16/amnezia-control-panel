@@ -377,6 +377,28 @@ function validatePolicy(policy) {
     policy.improveQualifyingGlobs ?? [],
   );
 
+  if (policy.trustedAutomationAllowedPaths) {
+    for (const [prefix, globs] of Object.entries(
+      policy.trustedAutomationAllowedPaths,
+    )) {
+      if (prefix.startsWith('_')) continue;
+      // Fail closed at the policy boundary: a malformed (non-array) entry or
+      // a key that drifted from trustedAutomationBranchPrefixes must throw
+      // here, not silently restore the unrestricted broad automation lane.
+      if (!Array.isArray(globs)) {
+        throw new Error(
+          `trustedAutomationAllowedPaths.${prefix} must be an array of path globs`,
+        );
+      }
+      if (!(policy.trustedAutomationBranchPrefixes ?? []).includes(prefix)) {
+        throw new Error(
+          `trustedAutomationAllowedPaths.${prefix} must match a trustedAutomationBranchPrefixes entry`,
+        );
+      }
+      validateSupportedGlobs(`trustedAutomationAllowedPaths.${prefix}`, globs);
+    }
+  }
+
   if (policy.auditSafe) {
     validateSupportedGlobs(
       'auditSafe.allowedPathGlobs',
@@ -460,9 +482,34 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
   const isAuditManualBranch =
     auditSafeConfig.manualBranchPrefix &&
     headRefName.startsWith(auditSafeConfig.manualBranchPrefix);
-  const isTrustedAutomation = policy.trustedAutomationBranchPrefixes.some(
-    (prefix) => headRefName.startsWith(prefix),
-  );
+  // Longest (most specific) matching prefix wins, so allowlist enforcement
+  // stays order-independent: a broader prefix listed before a narrower one
+  // (e.g. a future "mergify/") can never silently bypass the narrow
+  // prefix's path allow list.
+  const matchingTrustedAutomationPrefixes =
+    policy.trustedAutomationBranchPrefixes
+      .filter((prefix) => headRefName.startsWith(prefix))
+      .sort((a, b) => b.length - a.length);
+  const matchedTrustedAutomationPrefix =
+    matchingTrustedAutomationPrefixes[0] ?? '';
+  const isTrustedAutomation = matchedTrustedAutomationPrefix !== '';
+  // Per-prefix allow list bounds what a trusted automation branch may
+  // auto-merge: prefixes with an entry in trustedAutomationAllowedPaths stay
+  // eligible only while every changed file matches the entry's globs, so a
+  // config-migration prefix cannot carry arbitrary source changes into
+  // auto-merge. The entry resolves from the nearest matching prefix that
+  // carries one, so a narrower prefix without its own entry inherits the
+  // broader prefix's restriction instead of restoring the broad lane; no
+  // matching entry at all keeps the broad lane, and a present but malformed
+  // entry fails closed (matches nothing).
+  const trustedAutomationAllowedGlobs = matchingTrustedAutomationPrefixes
+    .map((prefix) => (policy.trustedAutomationAllowedPaths ?? {})[prefix])
+    .find((globs) => globs !== undefined);
+  const trustedAutomationAllowed =
+    trustedAutomationAllowedGlobs === undefined ||
+    (files.length > 0 &&
+      Array.isArray(trustedAutomationAllowedGlobs) &&
+      files.every((file) => matchesAny(file, trustedAutomationAllowedGlobs)));
   const isManualBranch = policy.manualOnlyBranchPrefixes.some((prefix) =>
     headRefName.startsWith(prefix),
   );
@@ -527,6 +574,12 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
   } else if (isTrustedAutomation) {
     prClass = 'automation-fix';
     requiredPassLabels = ['ai-review-passed', 'security-review-passed'];
+
+    if (!trustedAutomationAllowed) {
+      manualOnly = true;
+      blockedReason =
+        'trusted automation branch touched paths outside its allow list';
+    }
   } else if (dependabotUpdate) {
     const disallowedPrefix = policy.dependabot.manualOnlyBranchPrefixes.some(
       (prefix) => headRefName.startsWith(prefix),
@@ -587,7 +640,7 @@ function evaluatePrPolicy(pr, policy, filesPayload = null) {
     !isCrossRepository &&
     !manualOnly &&
     blockedLabels.length === 0 &&
-    (isTrustedAutomation ||
+    ((isTrustedAutomation && trustedAutomationAllowed) ||
       Boolean(isAuditSafeBranch) ||
       (isTrustedPlanningBranch && trustedPlanningAllowed) ||
       (isGsdExecutionBranch && gsdExecutionEvaluation?.eligible) ||
