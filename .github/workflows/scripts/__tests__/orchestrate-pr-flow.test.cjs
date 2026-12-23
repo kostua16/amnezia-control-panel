@@ -1531,6 +1531,124 @@ test('makeDecision still dispatches the finalizer for a maintainer-approved need
   assert.ok(!decision.desiredLabels.includes('flow/manual-only'));
 });
 
+test('makeDecision parks a policy-ineligible PR on terminal manual-only', () => {
+  // The finalizer decision for an untrusted-branch PR with no maintainer
+  // approval is deterministic (manual_only), so dispatching it would loop
+  // orchestrator -> finalizer -> manual_only forever while the required
+  // pr-flow/ready aggregate stays pending and blocks every merge lane.
+  const decision = makePrFlowDecision({
+    pr: {
+      ...basePr,
+      labels: [
+        'ai-review-passed',
+        'security-review-passed',
+        'flow/finalizer-dispatched',
+      ],
+      files: ['.mergify.yml'],
+    },
+    policy: {
+      blocking_labels_present: [],
+      manual_only: false,
+      eligible: false,
+      same_repo: true,
+      maintainerAssociations: ['OWNER'],
+    },
+    workerRuns: { codeReview: [] },
+    config: testConfig,
+    checkStatus: { status: 'passed', failing: [], pending: [], missing: [] },
+  });
+
+  assert.equal(decision.state, 'flow/manual-only');
+  assert.equal(decision.dispatch, null);
+  assert.ok(decision.desiredLabels.includes('flow/manual-only'));
+  assert.ok(decision.labelsToRemove.includes('flow/finalizer-dispatched'));
+});
+
+test('makeDecision still dispatches the finalizer for a maintainer-approved policy-ineligible PR', () => {
+  // Maintainer approval bypasses the finalizer's manual_only decision for
+  // untrusted branches, so the orchestrator must not park those PRs.
+  const decision = makePrFlowDecision({
+    pr: {
+      ...basePr,
+      labels: ['ai-review-passed', 'security-review-passed'],
+      files: ['.mergify.yml'],
+    },
+    policy: {
+      blocking_labels_present: [],
+      manual_only: false,
+      eligible: false,
+      maintainer_approved: true,
+      maintainerAssociations: ['OWNER'],
+    },
+    workerRuns: { codeReview: [] },
+    config: testConfig,
+    checkStatus: { status: 'passed', failing: [], pending: [], missing: [] },
+  });
+
+  assert.equal(decision.state, 'flow/finalizer-dispatched');
+  assert.deepEqual(decision.dispatch, {
+    key: 'finalizer',
+    workflow: 'pr-finalizer.yml',
+    inputs: undefined,
+  });
+  assert.ok(!decision.desiredLabels.includes('flow/manual-only'));
+});
+
+test('makeDecision keeps a policy-eligible PR on the finalizer dispatch path', () => {
+  const decision = makePrFlowDecision({
+    pr: {
+      ...basePr,
+      labels: ['ai-review-passed', 'security-review-passed'],
+      files: ['src/app/page.tsx'],
+    },
+    policy: {
+      blocking_labels_present: [],
+      manual_only: false,
+      eligible: true,
+      maintainerAssociations: ['OWNER'],
+    },
+    workerRuns: { codeReview: [] },
+    config: testConfig,
+    checkStatus: { status: 'passed', failing: [], pending: [], missing: [] },
+  });
+
+  assert.equal(decision.state, 'flow/finalizer-dispatched');
+  assert.deepEqual(decision.dispatch, {
+    key: 'finalizer',
+    workflow: 'pr-finalizer.yml',
+    inputs: undefined,
+  });
+  assert.ok(!decision.desiredLabels.includes('flow/manual-only'));
+});
+
+test('makeDecision does not inherit the manual-only park from an empty-policy fallback', () => {
+  // Drafts and non-passed checks evaluate no policy; the fallback object
+  // has no 'eligible' key and must stay on the existing dispatch path.
+  const decision = makePrFlowDecision({
+    pr: {
+      ...basePr,
+      labels: ['ai-review-passed', 'security-review-passed'],
+      files: ['src/app/page.tsx'],
+    },
+    policy: {
+      blocking_labels_present: [],
+      manual_only: false,
+      maintainerAssociations: ['OWNER'],
+    },
+    workerRuns: { codeReview: [] },
+    config: testConfig,
+    checkStatus: { status: 'passed', failing: [], pending: [], missing: [] },
+  });
+
+  assert.equal(decision.state, 'flow/finalizer-dispatched');
+  assert.deepEqual(decision.dispatch, {
+    key: 'finalizer',
+    workflow: 'pr-finalizer.yml',
+    inputs: undefined,
+  });
+  assert.ok(!decision.desiredLabels.includes('flow/manual-only'));
+});
+
 test('makeDecision keeps hard blockers as failures even with needs-review', () => {
   const decision = makePrFlowDecision({
     pr: {
