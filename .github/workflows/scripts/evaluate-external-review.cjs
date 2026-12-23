@@ -235,6 +235,30 @@ function ageMinutes(startedAt, now) {
   return Math.max(0, (current - started) / 60000);
 }
 
+// When the head actually entered the review flow: the oldest usable timestamp
+// observable on the head SHA, across commit statuses and check runs. Commit
+// metadata (committer/author dates) is deliberately excluded — a locally
+// built, cherry-picked, or clock-skewed commit can carry a moment far from
+// when the push reached GitHub, which would skip the gate before Kilo's
+// window opens or hold the gate forever on a future date. The orchestrator
+// re-posts its pending status on every wake and each re-post appends a new
+// status, so the NEWEST status resets each tick; the OLDEST one is stable
+// and marks when the head was first armed. No usable timestamp returns
+// null so the caller fails closed.
+function firstFlowSignalAt(statuses = [], checkRuns = []) {
+  const times = [
+    ...statuses.map((status) => status.created_at ?? status.createdAt),
+    ...checkRuns.map(
+      (check) => check.started_at ?? check.createdAt ?? check.created_at,
+    ),
+  ]
+    .map((value) => asDate(value))
+    .filter(Boolean)
+    .map((date) => date.getTime());
+  if (times.length === 0) return null;
+  return new Date(Math.min(...times)).toISOString();
+}
+
 function currentKiloReview(reviews = [], headSha) {
   return sortNewest(
     reviews.filter((review) => {
@@ -268,6 +292,17 @@ function currentKiloSummary({
     : null;
 }
 
+// A Kilo review comment attached to the current head. Shared by the blocking
+// finding scan and the activity scan so the commit-remap handling cannot drift
+// between them.
+function isKiloCommentOnHead(comment = {}, headSha) {
+  const user = comment.user ?? comment.author ?? {};
+  // GitHub can remap a thread's displayed commit when the PR head moves.
+  const reviewedCommit =
+    comment.original_commit_id ?? normalizeCommitId(comment);
+  return isKiloUser(user) && Boolean(headSha) && reviewedCommit === headSha;
+}
+
 function currentInlineIssue(
   reviewComments = [],
   headSha,
@@ -276,16 +311,10 @@ function currentInlineIssue(
   const blocking = resolveBlockingSeverities(blockingSeverities);
   return sortNewest(
     reviewComments.filter((comment) => {
-      const user = comment.user ?? comment.author ?? {};
-      // GitHub can remap a thread's displayed commit when the PR head moves.
-      const reviewedCommit =
-        comment.original_commit_id ?? normalizeCommitId(comment);
       // Non-blocking findings are dropped here, before the newest is picked,
       // so an older blocking finding cannot hide behind a newer suggestion.
       return (
-        isKiloUser(user) &&
-        headSha &&
-        reviewedCommit === headSha &&
+        isKiloCommentOnHead(comment, headSha) &&
         String(comment.body ?? '').trim().length > 0 &&
         isBlockingInline(comment.body, blocking)
       );
@@ -371,33 +400,32 @@ function evaluateExternalReview({
 
   // A head Kilo never touched has no Kilo summary, review, inline finding,
   // or check run. The orchestrator re-posts its own pending status context on
-  // every wake, and a fresh target URL re-creates the status, so that
-  // timestamp resets each tick and can never age out. Anchor the grace
-  // clock to the head commit (PR creation as a fallback) instead, and skip
-  // once the head itself is older than the wait. An unknown or missing date
-  // fails closed: ageMinutes returns 0, which never reaches the wait.
+  // every wake, and a fresh target URL re-creates the status, so the newest
+  // pending status resets each tick and can never age out. The oldest status
+  // or check-run timestamp on the head SHA is stable, though: it marks when
+  // the head actually entered the flow, and it ages out reliably. Skip once
+  // that moment is older than the wait. No usable timestamp fails closed:
+  // ageMinutes returns 0, which never reaches the wait.
+  //
+  // Kilo artifacts without a verdict — a marker-only summary, a review or
+  // inline comment with no summary, any check run including a completed
+  // one — are permanent, so treating them as unbounded activity would hold
+  // the gate forever. They widen the grace window instead of removing its
+  // cap: after twice the wait, a head that still has no verdict skips too.
   const kiloActivityOnHead =
     Boolean(summary) ||
     Boolean(currentKiloReview(reviews, headSha)) ||
     checkRuns.some(isKiloCheck) ||
-    reviewComments.some((comment) => {
-      const user = comment.user ?? comment.author ?? {};
-      // GitHub can remap a thread's displayed commit when the PR head moves.
-      const reviewedCommit =
-        comment.original_commit_id ?? normalizeCommitId(comment);
-      return isKiloUser(user) && Boolean(headSha) && reviewedCommit === headSha;
-    });
-  if (!kiloActivityOnHead) {
-    const noActivityAge = ageMinutes(
-      headCommittedAt ?? pr.created_at ?? pr.createdAt,
-      now,
-    );
-    if (noActivityAge >= Number(waitMinutes)) {
-      return {
-        state: 'skipped',
-        reason: `No current-head Kilo review activity after ${waitMinutes} minutes.`,
-      };
-    }
+    reviewComments.some((comment) => isKiloCommentOnHead(comment, headSha));
+  const flowAge = ageMinutes(firstFlowSignalAt(statuses, checkRuns), now);
+  const graceMinutes = Number(waitMinutes) * (kiloActivityOnHead ? 2 : 1);
+  if (flowAge >= graceMinutes) {
+    return {
+      state: 'skipped',
+      reason: kiloActivityOnHead
+        ? `No current-head Kilo verdict after ${graceMinutes} minutes.`
+        : `No current-head Kilo review activity after ${waitMinutes} minutes.`,
+    };
   }
 
   return {
