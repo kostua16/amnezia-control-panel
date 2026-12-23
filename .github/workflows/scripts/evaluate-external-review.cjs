@@ -369,6 +369,37 @@ function evaluateExternalReview({
     };
   }
 
+  // A head Kilo never touched has no Kilo summary, review, inline finding,
+  // or check run. The orchestrator re-posts its own pending status context on
+  // every wake, and a fresh target URL re-creates the status, so that
+  // timestamp resets each tick and can never age out. Anchor the grace
+  // clock to the head commit (PR creation as a fallback) instead, and skip
+  // once the head itself is older than the wait. An unknown or missing date
+  // fails closed: ageMinutes returns 0, which never reaches the wait.
+  const kiloActivityOnHead =
+    Boolean(summary) ||
+    Boolean(currentKiloReview(reviews, headSha)) ||
+    checkRuns.some(isKiloCheck) ||
+    reviewComments.some((comment) => {
+      const user = comment.user ?? comment.author ?? {};
+      // GitHub can remap a thread's displayed commit when the PR head moves.
+      const reviewedCommit =
+        comment.original_commit_id ?? normalizeCommitId(comment);
+      return isKiloUser(user) && Boolean(headSha) && reviewedCommit === headSha;
+    });
+  if (!kiloActivityOnHead) {
+    const noActivityAge = ageMinutes(
+      headCommittedAt ?? pr.created_at ?? pr.createdAt,
+      now,
+    );
+    if (noActivityAge >= Number(waitMinutes)) {
+      return {
+        state: 'skipped',
+        reason: `No current-head Kilo review activity after ${waitMinutes} minutes.`,
+      };
+    }
+  }
+
   return {
     state: 'pending',
     reason: 'Waiting for current-head Kilo review signal.',

@@ -318,3 +318,95 @@ test('no current-head Kilo reply skips after 30 minutes', () => {
 
   assert.equal(result.state, 'skipped');
 });
+
+test('no Kilo activity on an old head skips even while the pending status keeps being re-armed', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2026-06-24T11:10:00Z' },
+    statuses: [
+      {
+        context: 'pr-flow/kilo-review',
+        state: 'pending',
+        created_at: '2026-06-24T11:55:00Z',
+      },
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});
+
+test('no Kilo activity skips after the wait with no pending status at all', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2026-06-24T11:00:00Z' },
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});
+
+test('no Kilo activity stays pending before the wait elapses on the head commit', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2026-06-24T11:45:00Z' },
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('no Kilo activity with an unknown head date fails closed to pending', () => {
+  const result = evaluateExternalReview({
+    pr,
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a queued Kilo check run on an old head keeps waiting', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2026-06-24T11:00:00Z' },
+    checkRuns: [
+      { name: 'Kilo Code Review', status: 'queued', conclusion: null },
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a suggestions-only inline comment on the current head counts as Kilo activity', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2026-06-24T11:00:00Z' },
+    reviewComments: [
+      {
+        user: kilo,
+        commit_id: head,
+        body: '**SUGGESTION:** consider renaming x',
+        created_at: '2026-06-24T11:30:00Z',
+      },
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a stale Kilo summary for an old head does not stop the current head from skipping', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2026-06-24T11:00:00Z' },
+    comments: [summary('Status: 1 Issue Found', '2026-06-24T10:00:00Z')],
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});
+
+test('a current-head Kilo review without a summary counts as activity', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2026-06-24T11:00:00Z' },
+    reviews: [review()],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
