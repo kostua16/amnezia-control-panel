@@ -2008,7 +2008,19 @@ function makeDecision(context) {
     isMaintainerComment(event?.comment, policy.maintainerAssociations ?? []) &&
     hasStandaloneCommand(event?.comment?.body, '/review') &&
     !policy.dependabot;
-  const manualOnly = policy.manual_only || manualReviewLabels.length > 0;
+  // The finalizer decision for a policy-ineligible PR (untrusted branch
+  // class, no maintainer approval) is just as deterministic as the
+  // path-based manual-only case: it always returns manual_only, so
+  // dispatching it can never merge — it only re-arms the pending
+  // aggregate and re-dispatches forever. Park those PRs on the same
+  // terminal manual-only state. The 'eligible' key check keeps the
+  // empty-policy fallback (drafts, checks not passed) on the existing
+  // behavior: trust was never evaluated for those PRs.
+  const policyIneligible = 'eligible' in policy && !policy.eligible;
+  const manualOnly =
+    policy.manual_only ||
+    manualReviewLabels.length > 0 ||
+    (policyIneligible && !maintainerApproved);
   if (nonReviewHardBlockingLabels.length > 0) {
     return finish(
       'flow/review-blocked',
