@@ -235,23 +235,31 @@ function ageMinutes(startedAt, now) {
   return Math.max(0, (current - started) / 60000);
 }
 
-// When the head actually entered the review flow: the oldest usable timestamp
-// observable on the head SHA, across commit statuses and check runs. Commit
-// metadata (committer/author dates) is deliberately excluded — a locally
-// built, cherry-picked, or clock-skewed commit can carry a moment far from
-// when the push reached GitHub, which would skip the gate before Kilo's
-// window opens or hold the gate forever on a future date. The orchestrator
-// re-posts its pending status on every wake and each re-post appends a new
-// status, so the NEWEST status resets each tick; the OLDEST one is stable
-// and marks when the head was first armed. No usable timestamp returns
-// null so the caller fails closed.
-function firstFlowSignalAt(statuses = [], checkRuns = []) {
-  const times = [
-    ...statuses.map((status) => status.created_at ?? status.createdAt),
-    ...checkRuns.map(
-      (check) => check.started_at ?? check.createdAt ?? check.created_at,
-    ),
-  ]
+// The one-time marker context the orchestrator arms beside the gate's own
+// pending status: `pr-flow/kilo-review` -> `pr-flow/kilo-review-armed`.
+function armedMarkerContext(context = DEFAULT_CONTEXT) {
+  return `${context}-armed`;
+}
+
+// When the head actually entered the review flow: the `created_at` of the
+// orchestrator's one-time armed marker. The marker is a dedicated status
+// context posted exactly once when the gate first arms on the head SHA and
+// never re-posted, so its timestamp is stable under every production input
+// source. Those sources — the combined `commits/{sha}/status` REST read and
+// the GraphQL `statusCheckRollup` — report only the LATEST status per
+// context, so any anchor derived from other statuses or check runs is
+// wrong twice over: the gate's own pending status is re-armed every wake
+// (its latest entry always carries the previous wake's timestamp and can
+// never age out), and arbitrary CI statuses/check runs can predate flow
+// entry (a draft converted to ready, a reopened PR, a branch with older
+// checks) and would skip the gate before Kilo's window opens. Check-run
+// timestamps are unusable for the same reason and are absent on the
+// GraphQL path entirely. No marker returns null so the caller fails closed.
+function firstFlowSignalAt(statuses = [], context = DEFAULT_CONTEXT) {
+  const markerContext = armedMarkerContext(context);
+  const times = statuses
+    .filter((status) => status.context === markerContext)
+    .map((status) => status.created_at ?? status.createdAt)
     .map((value) => asDate(value))
     .filter(Boolean)
     .map((date) => date.getTime());
@@ -399,13 +407,12 @@ function evaluateExternalReview({
   }
 
   // A head Kilo never touched has no Kilo summary, review, inline finding,
-  // or check run. The orchestrator re-posts its own pending status context on
-  // every wake, and a fresh target URL re-creates the status, so the newest
-  // pending status resets each tick and can never age out. The oldest status
-  // or check-run timestamp on the head SHA is stable, though: it marks when
-  // the head actually entered the flow, and it ages out reliably. Skip once
-  // that moment is older than the wait. No usable timestamp fails closed:
-  // ageMinutes returns 0, which never reaches the wait.
+  // or check run. The gate's own pending status is re-posted every wake, so
+  // it can never age out; the flow ages from the one-time armed marker
+  // instead (see firstFlowSignalAt), and skips once that moment is older
+  // than the wait. Without a marker the gate fails closed: ageMinutes
+  // returns 0, which never reaches the wait, and the orchestrator arms the
+  // marker on its next wake.
   //
   // Kilo artifacts without a verdict — a marker-only summary, a review or
   // inline comment with no summary, any check run including a completed
@@ -417,7 +424,7 @@ function evaluateExternalReview({
     Boolean(currentKiloReview(reviews, headSha)) ||
     checkRuns.some(isKiloCheck) ||
     reviewComments.some((comment) => isKiloCommentOnHead(comment, headSha));
-  const flowAge = ageMinutes(firstFlowSignalAt(statuses, checkRuns), now);
+  const flowAge = ageMinutes(firstFlowSignalAt(statuses, context), now);
   const graceMinutes = Number(waitMinutes) * (kiloActivityOnHead ? 2 : 1);
   if (flowAge >= graceMinutes) {
     return {
@@ -458,6 +465,7 @@ module.exports = {
   DEFAULT_WAIT_MINUTES,
   KILO_MARKER,
   KILO_SEVERITIES,
+  armedMarkerContext,
   evaluateExternalReview,
   currentInlineIssue,
   inlineSeverity,
