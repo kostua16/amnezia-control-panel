@@ -318,3 +318,205 @@ test('no current-head Kilo reply skips after 30 minutes', () => {
 
   assert.equal(result.state, 'skipped');
 });
+
+// Production inputs carry only the LATEST status per context — the combined
+// `commits/{sha}/status` REST read and the GraphQL `statusCheckRollup` both
+// collapse history — so the re-armed `pr-flow/kilo-review` pending status
+// always carries the previous wake's timestamp and can never anchor a
+// timeout. The flow anchor is the orchestrator's one-time
+// `pr-flow/kilo-review-armed` marker instead (see ensureKiloArmedMarker in
+// orchestrate-pr-flow.cjs).
+function armedMarker(createdAt) {
+  return {
+    context: 'pr-flow/kilo-review-armed',
+    state: 'success',
+    created_at: createdAt,
+  };
+}
+
+function reArmedPending(createdAt) {
+  return {
+    context: 'pr-flow/kilo-review',
+    state: 'pending',
+    created_at: createdAt,
+  };
+}
+
+test('no Kilo activity skips once the armed marker is older than the wait', () => {
+  const result = evaluateExternalReview({
+    pr,
+    statuses: [
+      reArmedPending('2026-06-24T11:55:00Z'),
+      armedMarker('2026-06-24T11:10:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});
+
+test('a gate without the armed marker fails closed to pending', () => {
+  const result = evaluateExternalReview({
+    pr,
+    statuses: [reArmedPending('2026-06-24T11:55:00Z')],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('no Kilo activity stays pending before the wait elapses since the marker', () => {
+  const result = evaluateExternalReview({
+    pr,
+    statuses: [armedMarker('2026-06-24T11:45:00Z')],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('no Kilo activity with no statuses at all fails closed to pending', () => {
+  const result = evaluateExternalReview({
+    pr,
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a backdated head commit does not skip the gate before the wait elapses', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2020-01-01T00:00:00Z' },
+    statuses: [armedMarker('2026-06-24T11:45:00Z')],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a future-dated head commit still ages out from the flow anchor', () => {
+  const result = evaluateExternalReview({
+    pr: { ...pr, headCommittedAt: '2030-01-01T00:00:00Z' },
+    statuses: [
+      reArmedPending('2026-06-24T11:55:00Z'),
+      armedMarker('2026-06-24T11:10:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});
+
+test('old CI check runs predating the flow do not age the gate out', () => {
+  const result = evaluateExternalReview({
+    pr,
+    checkRuns: [
+      {
+        name: 'CI / test',
+        status: 'completed',
+        conclusion: 'success',
+        started_at: '2026-06-24T10:00:00Z',
+      },
+    ],
+    statuses: [armedMarker('2026-06-24T11:45:00Z')],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a queued Kilo check run keeps waiting within the widened grace window', () => {
+  const result = evaluateExternalReview({
+    pr,
+    // GraphQL-shaped check run: the rollup query maps no timestamps.
+    checkRuns: [
+      { name: 'Kilo Code Review', status: 'queued', conclusion: null },
+    ],
+    statuses: [
+      reArmedPending('2026-06-24T11:55:00Z'),
+      armedMarker('2026-06-24T11:40:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a queued Kilo check run without a verdict skips at the absolute cap', () => {
+  const result = evaluateExternalReview({
+    pr,
+    checkRuns: [
+      { name: 'Kilo Code Review', status: 'queued', conclusion: null },
+    ],
+    statuses: [
+      reArmedPending('2026-06-24T11:55:00Z'),
+      armedMarker('2026-06-24T11:00:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});
+
+test('a suggestions-only inline comment on the current head widens the grace window', () => {
+  const result = evaluateExternalReview({
+    pr,
+    reviewComments: [
+      {
+        user: kilo,
+        commit_id: head,
+        body: '**SUGGESTION:** consider renaming x',
+        created_at: '2026-06-24T11:30:00Z',
+      },
+    ],
+    statuses: [
+      reArmedPending('2026-06-24T11:55:00Z'),
+      armedMarker('2026-06-24T11:10:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a stale Kilo summary for an old head does not stop the current head from skipping', () => {
+  const result = evaluateExternalReview({
+    pr,
+    comments: [summary('Status: 1 Issue Found', '2026-06-24T10:00:00Z')],
+    statuses: [
+      reArmedPending('2026-06-24T11:55:00Z'),
+      armedMarker('2026-06-24T11:10:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});
+
+test('a current-head Kilo review without a summary widens the grace window', () => {
+  const result = evaluateExternalReview({
+    pr,
+    reviews: [review(head, '2026-06-24T11:50:00Z')],
+    statuses: [
+      reArmedPending('2026-06-24T11:55:00Z'),
+      armedMarker('2026-06-24T11:10:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'pending');
+});
+
+test('a marker-only current summary without a verdict skips at the absolute cap', () => {
+  const result = evaluateExternalReview({
+    pr,
+    comments: [summary('Status: Still running', '2026-06-24T11:50:00Z')],
+    statuses: [
+      reArmedPending('2026-06-24T11:40:00Z'),
+      armedMarker('2026-06-24T11:00:00Z'),
+    ],
+    now,
+  });
+
+  assert.equal(result.state, 'skipped');
+});

@@ -8,6 +8,7 @@ const {
   buildFlowVisibility,
   buildGraphqlArgs,
   collectLegacyWorkerRuns,
+  ensureKiloArmedMarker,
   evaluatePolicy,
   getWorkerDispatchRef,
   makeDecision: makePrFlowDecision,
@@ -2588,4 +2589,68 @@ test('publishVisibilityUpdates keeps the failure handling when the comment write
   assert.equal(built[0].visibilityErrors, visibilityErrors);
   assert.deepEqual(aggregates, [errorVisibility.aggregate]);
   assert.equal(visibilityErrors.length, 1);
+});
+
+test('ensureKiloArmedMarker posts the one-time armed marker when absent', () => {
+  const posted = [];
+  ensureKiloArmedMarker(
+    { headSha: 'abc123' },
+    {
+      readStatuses: () => [
+        { context: 'pr-flow/kilo-review', state: 'pending' },
+      ],
+      publishStatus: (_pr, status) => posted.push(status),
+      currentRunUrl: 'https://example.com/run/1',
+    },
+  );
+
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].context, 'pr-flow/kilo-review-armed');
+  assert.equal(posted[0].state, 'success');
+  assert.equal(posted[0].targetUrl, 'https://example.com/run/1');
+});
+
+test('ensureKiloArmedMarker never re-posts an existing marker', () => {
+  const posted = [];
+  ensureKiloArmedMarker(
+    { headSha: 'abc123' },
+    {
+      readStatuses: () => [
+        { context: 'pr-flow/kilo-review-armed', state: 'success' },
+      ],
+      publishStatus: (_pr, status) => posted.push(status),
+    },
+  );
+
+  assert.equal(posted.length, 0);
+});
+
+test('ensureKiloArmedMarker warns instead of throwing when reads or posts fail', () => {
+  const readErrors = [];
+  const originalWarn = console.warn;
+  console.warn = (message) => readErrors.push(message);
+  try {
+    ensureKiloArmedMarker(
+      { headSha: 'abc123' },
+      {
+        readStatuses: () => {
+          throw new Error('gh exploded');
+        },
+        publishStatus: () => {},
+      },
+    );
+    ensureKiloArmedMarker(
+      { headSha: 'abc123' },
+      {
+        readStatuses: () => [],
+        publishStatus: () => {
+          throw new Error('gh exploded');
+        },
+      },
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(readErrors.length, 2);
 });

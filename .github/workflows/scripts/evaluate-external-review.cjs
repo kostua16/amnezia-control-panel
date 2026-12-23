@@ -235,6 +235,38 @@ function ageMinutes(startedAt, now) {
   return Math.max(0, (current - started) / 60000);
 }
 
+// The one-time marker context the orchestrator arms beside the gate's own
+// pending status: `pr-flow/kilo-review` -> `pr-flow/kilo-review-armed`.
+function armedMarkerContext(context = DEFAULT_CONTEXT) {
+  return `${context}-armed`;
+}
+
+// When the head actually entered the review flow: the `created_at` of the
+// orchestrator's one-time armed marker. The marker is a dedicated status
+// context posted exactly once when the gate first arms on the head SHA and
+// never re-posted, so its timestamp is stable under every production input
+// source. Those sources — the combined `commits/{sha}/status` REST read and
+// the GraphQL `statusCheckRollup` — report only the LATEST status per
+// context, so any anchor derived from other statuses or check runs is
+// wrong twice over: the gate's own pending status is re-armed every wake
+// (its latest entry always carries the previous wake's timestamp and can
+// never age out), and arbitrary CI statuses/check runs can predate flow
+// entry (a draft converted to ready, a reopened PR, a branch with older
+// checks) and would skip the gate before Kilo's window opens. Check-run
+// timestamps are unusable for the same reason and are absent on the
+// GraphQL path entirely. No marker returns null so the caller fails closed.
+function firstFlowSignalAt(statuses = [], context = DEFAULT_CONTEXT) {
+  const markerContext = armedMarkerContext(context);
+  const times = statuses
+    .filter((status) => status.context === markerContext)
+    .map((status) => status.created_at ?? status.createdAt)
+    .map((value) => asDate(value))
+    .filter(Boolean)
+    .map((date) => date.getTime());
+  if (times.length === 0) return null;
+  return new Date(Math.min(...times)).toISOString();
+}
+
 function currentKiloReview(reviews = [], headSha) {
   return sortNewest(
     reviews.filter((review) => {
@@ -268,6 +300,17 @@ function currentKiloSummary({
     : null;
 }
 
+// A Kilo review comment attached to the current head. Shared by the blocking
+// finding scan and the activity scan so the commit-remap handling cannot drift
+// between them.
+function isKiloCommentOnHead(comment = {}, headSha) {
+  const user = comment.user ?? comment.author ?? {};
+  // GitHub can remap a thread's displayed commit when the PR head moves.
+  const reviewedCommit =
+    comment.original_commit_id ?? normalizeCommitId(comment);
+  return isKiloUser(user) && Boolean(headSha) && reviewedCommit === headSha;
+}
+
 function currentInlineIssue(
   reviewComments = [],
   headSha,
@@ -276,16 +319,10 @@ function currentInlineIssue(
   const blocking = resolveBlockingSeverities(blockingSeverities);
   return sortNewest(
     reviewComments.filter((comment) => {
-      const user = comment.user ?? comment.author ?? {};
-      // GitHub can remap a thread's displayed commit when the PR head moves.
-      const reviewedCommit =
-        comment.original_commit_id ?? normalizeCommitId(comment);
       // Non-blocking findings are dropped here, before the newest is picked,
       // so an older blocking finding cannot hide behind a newer suggestion.
       return (
-        isKiloUser(user) &&
-        headSha &&
-        reviewedCommit === headSha &&
+        isKiloCommentOnHead(comment, headSha) &&
         String(comment.body ?? '').trim().length > 0 &&
         isBlockingInline(comment.body, blocking)
       );
@@ -369,6 +406,35 @@ function evaluateExternalReview({
     };
   }
 
+  // A head Kilo never touched has no Kilo summary, review, inline finding,
+  // or check run. The gate's own pending status is re-posted every wake, so
+  // it can never age out; the flow ages from the one-time armed marker
+  // instead (see firstFlowSignalAt), and skips once that moment is older
+  // than the wait. Without a marker the gate fails closed: ageMinutes
+  // returns 0, which never reaches the wait, and the orchestrator arms the
+  // marker on its next wake.
+  //
+  // Kilo artifacts without a verdict — a marker-only summary, a review or
+  // inline comment with no summary, any check run including a completed
+  // one — are permanent, so treating them as unbounded activity would hold
+  // the gate forever. They widen the grace window instead of removing its
+  // cap: after twice the wait, a head that still has no verdict skips too.
+  const kiloActivityOnHead =
+    Boolean(summary) ||
+    Boolean(currentKiloReview(reviews, headSha)) ||
+    checkRuns.some(isKiloCheck) ||
+    reviewComments.some((comment) => isKiloCommentOnHead(comment, headSha));
+  const flowAge = ageMinutes(firstFlowSignalAt(statuses, context), now);
+  const graceMinutes = Number(waitMinutes) * (kiloActivityOnHead ? 2 : 1);
+  if (flowAge >= graceMinutes) {
+    return {
+      state: 'skipped',
+      reason: kiloActivityOnHead
+        ? `No current-head Kilo verdict after ${graceMinutes} minutes.`
+        : `No current-head Kilo review activity after ${waitMinutes} minutes.`,
+    };
+  }
+
   return {
     state: 'pending',
     reason: 'Waiting for current-head Kilo review signal.',
@@ -399,6 +465,7 @@ module.exports = {
   DEFAULT_WAIT_MINUTES,
   KILO_MARKER,
   KILO_SEVERITIES,
+  armedMarkerContext,
   evaluateExternalReview,
   currentInlineIssue,
   inlineSeverity,

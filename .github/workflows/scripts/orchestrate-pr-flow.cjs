@@ -9,7 +9,11 @@ const {
   collectCheckEvidence,
   getRequiredCheckStatus,
 } = require('./required-check-evidence.cjs');
-const { evaluateExternalReview } = require('./evaluate-external-review.cjs');
+const {
+  armedMarkerContext,
+  DEFAULT_CONTEXT: KILO_REVIEW_CONTEXT,
+  evaluateExternalReview,
+} = require('./evaluate-external-review.cjs');
 const { fetchReviewInputsGraphql } = require('./lib/review-inputs-graphql.cjs');
 // Shared sticky-comment create-or-update helper (single source for the
 // marker-based PR comment upsert used across review/size/orchestration scripts).
@@ -1576,6 +1580,54 @@ function fetchCheckRuns(headSha) {
   return response?.check_runs ?? [];
 }
 
+// The Kilo gate's timeout anchor. `pr-flow/kilo-review` is re-armed on every
+// wake, and every production status read reports only the latest entry per
+// context, so the gate's own pending status can never age out. This marker
+// is the one exception: a dedicated context posted exactly once when the
+// gate first arms on the head SHA and never re-posted, so its `created_at`
+// stays the moment the head entered the flow and the evaluator anchors its
+// wait on it (see firstFlowSignalAt). `success` state keeps it from reading
+// as a perpetually pending check. A read or post failure only warns: the
+// gate then fails closed and the next wake retries.
+function ensureKiloArmedMarker(
+  pr,
+  {
+    context = KILO_REVIEW_CONTEXT,
+    readStatuses = fetchCommitStatuses,
+    publishStatus = publishCommitStatus,
+    currentRunUrl = getCurrentRunUrl(),
+  } = {},
+) {
+  const markerContext = armedMarkerContext(context);
+  let existing;
+  try {
+    existing = readStatuses(pr.headSha);
+  } catch (error) {
+    console.warn(
+      `orchestrate-pr-flow: could not read statuses before arming the Kilo marker: ${formatCommandError(error)}`,
+    );
+    return;
+  }
+  if (
+    Array.isArray(existing) &&
+    existing.some((status) => status?.context === markerContext)
+  ) {
+    return;
+  }
+  try {
+    publishStatus(pr, {
+      state: 'success',
+      context: markerContext,
+      description: 'Kilo review gate armed for this head.',
+      targetUrl: currentRunUrl,
+    });
+  } catch (error) {
+    console.warn(
+      `orchestrate-pr-flow: could not arm the Kilo marker: ${formatCommandError(error)}`,
+    );
+  }
+}
+
 // `strict` drops the empty fallback so a failed commit read throws instead of
 // reading as "date unknown". The orchestrator wants the fallback (an unknown
 // date only sends the worker-run lookup to the per-workflow path), but the
@@ -2631,6 +2683,12 @@ function main() {
       externalReview = timeStep(timings, 'worker-runs', () =>
         collectExternalReview(pr, { source: reviewSource }),
       );
+      // Arm the one-time marker the evaluator's timeout anchors on. Posted
+      // while the gate is armed, so a Kilo-verdictless head converges on a
+      // skip instead of pending forever.
+      if (externalReview.state === 'pending') {
+        ensureKiloArmedMarker(pr);
+      }
     }
   }
 
@@ -2822,6 +2880,7 @@ module.exports = {
   matchesWorkerTitle,
   getRequiredCheckStatus,
   evaluatePolicy,
+  ensureKiloArmedMarker,
   makeDecision,
   MAX_CODE_REVIEW_RETRIES,
   MAX_FINALIZER_RETRIES,
